@@ -71,7 +71,6 @@ func (i *IptablesManager) ConfigurePolicy(enabled, exclude bool, groups []RuleGr
 				logx.Warnf("remove stale kill switch (%s): %v", f.iptablesCmd, err)
 			}
 		}
-		return nil
 	}
 	return i.setProtectedGroupsLocked(groups, true)
 }
@@ -83,9 +82,6 @@ func (i *IptablesManager) SetProtectedGroups(groups []RuleGroup) error {
 }
 
 func (i *IptablesManager) setProtectedGroupsLocked(groups []RuleGroup, startup bool) error {
-	if !i.guard.enabled {
-		return nil
-	}
 	var names []string
 	for _, group := range groups {
 		if len(group.Rules) == 0 {
@@ -95,24 +91,18 @@ func (i *IptablesManager) setProtectedGroupsLocked(groups []RuleGroup, startup b
 		if err != nil {
 			return err
 		}
-		if startup {
-			// A domain-only group may have no static entries to trigger
-			// migration. Apply changed timeout settings before serving DNS.
-			for _, fam := range i.defaultFamilies() {
-				set, family, err := ipsetNameForFamily(group.TypeName, group.ChainName, fam.f.iptablesCmd == familyV6.iptablesCmd)
-				if err != nil {
-					return err
-				}
-				if _, err := EnsureIPSet(set, family, i.entryTimeout); err != nil {
-					return err
-				}
-			}
-		} else if err := i.EnsureMarkIPSets(name); err != nil {
+		if err := i.ensureRoutingSets(name, startup); err != nil {
 			return err
 		}
 		names = append(names, name)
 	}
 	old := i.guard.sets
+	if err := i.syncDomainLists(names); err != nil {
+		if !startup {
+			return errors.Join(err, i.syncDomainLists(old))
+		}
+		return err
+	}
 	i.guard.sets = names
 	if err := i.syncGuardLocked(false); err != nil {
 		// During startup keep any protection that could be installed.
@@ -120,6 +110,7 @@ func (i *IptablesManager) setProtectedGroupsLocked(groups []RuleGroup, startup b
 		if !startup {
 			i.guard.sets = old
 			i.updateGuardLocked()
+			return errors.Join(err, i.syncDomainLists(old))
 		}
 		return err
 	}
@@ -175,10 +166,9 @@ func (i *IptablesManager) guardRules(f ipFamily) string {
 	// Explicit VPN destinations win over a direct name sharing a CDN IP.
 	if !full || i.hasExclude {
 		for _, name := range i.guard.sets {
-			if v6 {
-				name += ipv6Suffix
-			}
+			name = familySet(name, v6)
 			add("-m set --match-set " + name + " dst -j DROP")
+			add("-m set --match-set " + staticSet(name) + " dst -j DROP")
 		}
 	}
 	if full {

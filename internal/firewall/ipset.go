@@ -404,7 +404,7 @@ func parseCommentFromLine(line string) string {
 // Read incrementally: an ipset dump may contain tens of thousands of
 // unrelated entries. The optional domain is a cheap prefilter; callers
 // still verify the exact comment before modifying any address.
-func scanCommentedEntries(r io.Reader, name, domain string) ([]ipsetEntry, error) {
+func scanSetEntries(r io.Reader, name, domain string) ([]ipsetEntry, error) {
 	scanner := bufio.NewScanner(r)
 	prefix := []byte("add " + name + " ")
 	needle := []byte(domain)
@@ -414,19 +414,13 @@ func scanCommentedEntries(r io.Reader, name, domain string) ([]ipsetEntry, error
 		if !ok || !bytes.Contains(line, needle) {
 			continue
 		}
-		ip, _, ok := bytes.Cut(line, []byte(" "))
-		if !ok {
-			continue
-		}
-		comment := parseCommentFromLine(string(line))
-		if comment != "" {
-			entries = append(entries, ipsetEntry{Entry: string(ip), Comment: comment})
-		}
+		ip, _, _ := bytes.Cut(line, []byte(" "))
+		entries = append(entries, ipsetEntry{Entry: string(ip), Comment: parseCommentFromLine(string(line))})
 	}
 	return entries, scanner.Err()
 }
 
-func listEntriesWithComments(name, domain string) ([]ipsetEntry, error) {
+func listSetEntries(name, domain string) ([]ipsetEntry, error) {
 	if err := initCheck(); err != nil {
 		return nil, err
 	}
@@ -440,7 +434,7 @@ func listEntriesWithComments(name, domain string) ([]ipsetEntry, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	entries, scanErr := scanCommentedEntries(stdout, name, domain)
+	entries, scanErr := scanSetEntries(stdout, name, domain)
 	stdout.Close()
 	if err := cmd.Wait(); err != nil {
 		// Deleting a rule can involve a family that was never created.

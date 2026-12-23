@@ -294,7 +294,9 @@ func (i *IptablesManager) buildRedirectBatch(f ipFamily, routing map[string]vpnR
 	buildXrayChains(b, existing, specs, nil,
 		func(batch *iptablesBatch, chainName string, spec ChainSpec, iface string) {
 			addReturnCIDRs(batch, chainName, iface, i.exceptionsFor(f))
-			batch.Add(redirectRuleSpec(chainName, iface, spec.IPSetName, spec.Port))
+			for _, match := range destinationMatches(spec.IPSetName, f.iptablesCmd == familyV6.iptablesCmd) {
+				batch.Add(fmt.Sprintf("-A %s -i %s -p tcp %s -j REDIRECT --to-ports %d", chainName, iface, match, spec.Port))
+			}
 		},
 	)
 
@@ -335,16 +337,6 @@ func updateRoutingMap(routing map[string]vpnRoutingInfo, specs []ChainSpec, tabl
 		}
 		routing[spec.IPSetName] = info
 	}
-}
-
-func redirectRuleSpec(chainName, iface, ipsetName string, port int) string {
-	return fmt.Sprintf(
-		"-A %s -i %s -p tcp -m set --match-set %s dst -j REDIRECT --to-ports %d",
-		chainName,
-		iface,
-		ipsetName,
-		port,
-	)
 }
 
 func addReturnCIDRs(b *iptablesBatch, chainName, iface string, cidrs []string) {
@@ -437,7 +429,7 @@ func (i *IptablesManager) applyMarkChain(f ipFamily, chain, set string, mark int
 			continue
 		}
 		snapshot, readErr := markSnapshot(f.iptablesCmd)
-		if readErr == nil && markChainIntact(snapshot, chain, set, ifaces) {
+		if readErr == nil && markChainIntact(snapshot, chain, set, ifaces, f.iptablesCmd == familyV6.iptablesCmd) {
 			return jumps, nil
 		}
 		err = fmt.Errorf("incomplete %s after firewall reload", chain)
@@ -456,8 +448,9 @@ func appendMarkRules(b *iptablesBatch, chainName, ipsetName string, mark int, if
 
 	addReturnCIDRs(b, chainName, iface, exceptions)
 
-	b.Add(fmt.Sprintf("-A %s -i %s -m set --match-set %s dst -j MARK --set-mark %d",
-		chainName, iface, ipsetName, mark))
+	for _, match := range destinationMatches(ipsetName, b.cmd == familyV6.iptablesCmd) {
+		b.Add(fmt.Sprintf("-A %s -i %s %s -j MARK --set-mark %d", chainName, iface, match, mark))
+	}
 
 	if withConnmark {
 		b.Add(fmt.Sprintf("-A %s -i %s -m mark --mark %d -j CONNMARK --save-mark --nfmask %s --ctmask %s",

@@ -23,6 +23,7 @@ func (i *IptablesManager) RoutingIntact() bool {
 	var defaults []defaultProbe
 	var tproxyFamilies []ipFamily
 	i.mu.Lock()
+	names := i.guard.sets
 	for _, fam := range i.defaultFamilies() {
 		if spec, ok, _ := i.defaultSpecLocked(fam.f, fam.routing); ok {
 			defaults = append(defaults, defaultProbe{fam.f, spec.table})
@@ -53,6 +54,9 @@ func (i *IptablesManager) RoutingIntact() bool {
 	}
 	i.mu.Unlock()
 
+	if len(names) != 0 && !i.domainListsIntact(names) {
+		return false
+	}
 	snapshots := make(map[string]string)
 	for _, p := range probes {
 		if !IPSetExists(p.ipsetName) {
@@ -73,7 +77,7 @@ func (i *IptablesManager) RoutingIntact() bool {
 			}
 			snapshots[p.iptablesCmd] = snapshot
 		}
-		if !markChainIntact(snapshot, p.chain, p.ipsetName, p.markIfaces) {
+		if !markChainIntact(snapshot, p.chain, p.ipsetName, p.markIfaces, p.iptablesCmd == familyV6.iptablesCmd) {
 			return false
 		}
 	}
@@ -110,12 +114,17 @@ func markSnapshot(cmd string) (string, error) {
 
 // A chain can still exist after the firmware has flushed its contents or
 // removed a single LAN jump. Both cases require a fresh ruleset.
-func markChainIntact(snapshot, chain, set string, ifaces []string) bool {
+func markChainIntact(snapshot, chain, set string, ifaces []string, v6 bool) bool {
 	for _, iface := range ifaces {
 		jump := preroutingJumpSpec(chain, iface) + "\n"
-		rule := "-A " + chain + " -i " + iface + " -m set --match-set " + set + " dst -j MARK "
-		if strings.Count(snapshot, jump) != 1 || strings.Count(snapshot, rule) != 1 {
+		if strings.Count(snapshot, jump) != 1 {
 			return false
+		}
+		for _, match := range destinationMatches(set, v6) {
+			rule := "-A " + chain + " -i " + iface + " " + match + " -j MARK "
+			if strings.Count(snapshot, rule) != 1 {
+				return false
+			}
 		}
 	}
 	return len(ifaces) > 0

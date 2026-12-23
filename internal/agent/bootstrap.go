@@ -103,12 +103,12 @@ func buildRuntimeGraph(cfg conf.FullConfig) (*runtimeGraph, error) {
 		upstream.Close()
 		return nil, fmt.Errorf("configure LAN policy: %w", err)
 	}
-	if err := ipRules.PruneExcluded(groups); err != nil {
+	if err := ipRules.ReconcileDNS(groups); err != nil {
 		upstream.Close()
-		return nil, fmt.Errorf("prepare network.exclude: %w", err)
+		return nil, fmt.Errorf("reconcile DNS routes: %w", err)
 	}
+	unblockManager.SetGroupObserver(iptables.SetProtectedGroups)
 	if opts.KillSwitch {
-		unblockManager.SetGroupObserver(iptables.SetProtectedGroups)
 		logx.Infof("Kill switch enabled for LAN interfaces %v", cfg.Network.LANInterfaces)
 	}
 	iptables.CleanupStaleState()

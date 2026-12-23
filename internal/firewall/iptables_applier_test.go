@@ -2,10 +2,32 @@ package firewall
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 )
+
+func TestDomainPriorityAcrossFamilies(t *testing.T) {
+	for _, family := range []ipFamily{familyV4, familyV6} {
+		suffix := ""
+		if family.iptablesCmd == "ip6tables" {
+			suffix = "-6"
+		}
+		set := "vpner-Wireguard-ee" + suffix
+		dns := "--match-set " + set + " dst"
+		fallback := "--match-set vpnet-Wireguard-ee" + suffix + " dst -m set ! --match-set vpn-domains" + suffix + " dst"
+		b := newBatch(family.iptablesCmd, tableMangle)
+		appendMarkRules(b, "VPN_A", set, 146, "br0", true, nil)
+		addTProxyProtocolRules(b, "VPN_B", "br0", set, 8443)
+		rules := b.buf.String()
+		for _, match := range []string{dns, fallback} {
+			if strings.Count(rules, match+" -j MARK ") != 1 || strings.Count(rules, match+" -j TPROXY ") != 2 {
+				t.Fatalf("missing domain priority for %s in %s", match, rules)
+			}
+		}
+	}
+}
 
 func TestMarkAndTableFitBusyboxTableRange(t *testing.T) {
 	t.Parallel()

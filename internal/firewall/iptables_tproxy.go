@@ -179,11 +179,11 @@ func inputBypassRuleSpecHex() string {
 }
 
 func addTProxyProtocolRules(b *iptablesBatch, chainName, iface, ipsetName string, port int) {
-	for _, proto := range []string{"tcp", "udp"} {
-		b.Add(fmt.Sprintf(
-			"-A %s -i %s -p %s -m set --match-set %s dst -j TPROXY --on-port %d --tproxy-mark %s",
-			chainName, iface, proto, ipsetName, port, tproxyMark,
-		))
+	for _, match := range destinationMatches(ipsetName, b.cmd == familyV6.iptablesCmd) {
+		for _, proto := range []string{"tcp", "udp"} {
+			b.Add(fmt.Sprintf("-A %s -i %s -p %s %s -j TPROXY --on-port %d --tproxy-mark %s",
+				chainName, iface, proto, match, port, tproxyMark))
+		}
 	}
 }
 

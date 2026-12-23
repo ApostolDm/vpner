@@ -86,7 +86,6 @@ func TestIsCandidate(t *testing.T) {
 	t.Parallel()
 
 	registry := NewIPSetRegistry()
-	registry.RegisterStaticEntry("vpner-x", "8.8.8.8")
 	sweeper := &KeepaliveSweeper{registry: registry, entryTimeout: 3600, threshold: 600}
 
 	cases := []struct {
@@ -105,7 +104,7 @@ func TestIsCandidate(t *testing.T) {
 		{keepaliveEntry{Entry: "2a00:1450::5e", Timeout: 42, Comment: "vpner|rule=a|domain=b"}, "2a00:1450::5e"},
 	}
 	for _, tc := range cases {
-		key, ok := sweeper.isCandidate("vpner-x", tc.entry)
+		key, ok := sweeper.isCandidate(tc.entry)
 		if ok != (tc.wantKey != "") || key != tc.wantKey {
 			t.Errorf("isCandidate(%#v) = (%q,%v), want key %q", tc.entry, key, ok, tc.wantKey)
 		}

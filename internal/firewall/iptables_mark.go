@@ -18,18 +18,37 @@ func (i *IptablesManager) MarkRouteKnown(ipsetName string) bool {
 }
 
 func (i *IptablesManager) EnsureMarkIPSets(ipsetName string) error {
-	if err := ensureManagedIPSet(ipsetName, false, i.entryTimeout); err != nil {
-		return err
-	}
-	if !i.ipv6Enabled {
-		return nil
-	}
+	return i.ensureRoutingSets(ipsetName, false)
+}
 
-	ipsetName6, err := IpsetName6FromBase(ipsetName)
-	if err != nil {
-		return err
+func (i *IptablesManager) ensureRoutingSets(ipsetName string, startup bool) error {
+	for _, fam := range i.defaultFamilies() {
+		name := ipsetName
+		v6 := fam.f.iptablesCmd == familyV6.iptablesCmd
+		if v6 {
+			var err error
+			name, err = IpsetName6FromBase(ipsetName)
+			if err != nil {
+				return err
+			}
+		}
+		if startup {
+			// Check the configured timeout before reusing a previous DNS set.
+			family := "inet"
+			if v6 {
+				family = "inet6"
+			}
+			if _, err := EnsureIPSet(name, family, i.entryTimeout); err != nil {
+				return err
+			}
+		} else if err := ensureManagedIPSet(name, v6, i.entryTimeout); err != nil {
+			return err
+		}
+		if err := ensureManagedIPSet(staticSet(name), v6, 0); err != nil {
+			return err
+		}
 	}
-	return ensureManagedIPSet(ipsetName6, true, i.entryTimeout)
+	return nil
 }
 
 func (i *IptablesManager) AddMarkRoute(vpnType vpnkind.Kind, ipsetName string, lanIfaces []string, vpnIface string) error {

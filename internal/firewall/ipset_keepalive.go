@@ -130,7 +130,7 @@ func scanSaveEntries(r io.Reader, name string, fn func(keepaliveEntry)) error {
 	return scanner.Err()
 }
 
-func (k *KeepaliveSweeper) isCandidate(name string, entry keepaliveEntry) (string, bool) {
+func (k *KeepaliveSweeper) isCandidate(entry keepaliveEntry) (string, bool) {
 	if entry.Timeout <= 0 || entry.Timeout >= k.threshold {
 		return "", false
 	}
@@ -139,9 +139,6 @@ func (k *KeepaliveSweeper) isCandidate(name string, entry keepaliveEntry) (strin
 	}
 	ip := net.ParseIP(entry.Entry)
 	if ip == nil {
-		return "", false
-	}
-	if k.registry.IsStaticEntry(name, entry.Entry) {
 		return "", false
 	}
 	if !strings.HasPrefix(entry.Comment, ipsetCommentPrefix) || !safeKeepaliveComment(entry.Comment) {
@@ -275,7 +272,7 @@ func (k *KeepaliveSweeper) collectCandidates(name string) (map[string]keepaliveE
 	}
 	want := make(map[string]keepaliveEntry)
 	scanErr := scanSaveEntries(stdout, name, func(entry keepaliveEntry) {
-		if key, ok := k.isCandidate(name, entry); ok {
+		if key, ok := k.isCandidate(entry); ok {
 			want[key] = entry
 		}
 	})

@@ -6,6 +6,14 @@
 
 Run commands in Entware. Replace `Wireguard0` or `xray1` with your connection name.
 
+## When a domain and a subnet use different VPNs
+
+**Domain rules take priority over individual IPs and subnets.** Suppose `203.0.113.0/24` uses `Wireguard1` and `*.example.org` uses `Wireguard2`. Once the router resolves `example.org` to `203.0.113.7`, new connections to that address use `Wireguard2`. Other addresses in the subnet keep their original route.
+
+Use the router's DNS. When switching VPNs, move the domain rule to the intended tunnel, clear your device's DNS cache and reconnect. Existing connections may keep their previous route.
+
+Priority lasts while the router retains the address for the domain. If several sites share that IP, the route affects all of them. Run `vpnerctl unblock list` to check your rules.
+
 <a name="exclude"></a>
 
 ## Keep one subdomain on your regular connection

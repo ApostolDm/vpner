@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestStaticBatchScript(t *testing.T) {
 	}
 }
 
-func TestScanCommentedEntries(t *testing.T) {
+func TestScanSetEntries(t *testing.T) {
 	raw := `create test hash:net comment
 add test 203.0.113.1
 add other 203.0.113.2 comment "a.example"
@@ -57,9 +58,15 @@ add test 203.0.113.3 timeout 0 comment "vpner|rule=*x*|domain=a.example"
 add test 203.0.113.4 comment "a.example"
 add test 203.0.113.5 comment "b.example"
 `
-	for domain, n := range map[string]int{"a.example": 2, "": 3, "missing": 0} {
-		got, err := scanCommentedEntries(strings.NewReader(raw), "test", domain)
-		if err != nil || len(got) != n || n > 0 && (got[0].Entry != "203.0.113.3" || got[1].Comment != "a.example") {
+	all := []ipsetEntry{
+		{Entry: "203.0.113.1"},
+		{Entry: "203.0.113.3", Comment: "vpner|rule=*x*|domain=a.example"},
+		{Entry: "203.0.113.4", Comment: "a.example"},
+		{Entry: "203.0.113.5", Comment: "b.example"},
+	}
+	for domain, want := range map[string][]ipsetEntry{"a.example": all[1:3], "": all, "missing": nil} {
+		got, err := scanSetEntries(strings.NewReader(raw), "test", domain)
+		if err != nil || !slices.Equal(got, want) {
 			t.Fatalf("%q: %+v %v", domain, got, err)
 		}
 	}

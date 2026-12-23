@@ -2,7 +2,6 @@ package firewall
 
 import (
 	"net"
-	"strings"
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/matcher"
@@ -57,33 +56,6 @@ func (m *IpRuleManager) prepareDirect(domain string, ips []net.IP, force bool) e
 		unlock()
 		if err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// PruneExcluded runs before serving DNS. A previous configuration may have
-// put the now-excluded hostname into a VPN set (permanently in legacy mode).
-func (m *IpRuleManager) PruneExcluded(groups []RuleGroup) error {
-	if len(m.exclude) == 0 {
-		return nil
-	}
-	for _, group := range groups {
-		for _, v6 := range []bool{false, true} {
-			if v6 && !m.ipv6Enabled {
-				continue
-			}
-			name, _, err := ipsetNameForFamily(group.TypeName, group.ChainName, v6)
-			if err != nil {
-				return err
-			}
-			err = removeMatchingEntries(m.registry, name, m.ipsetDebug, func(comment string) bool {
-				_, domain, ok := strings.Cut(comment, ipsetCommentDomainPart)
-				return ok && strings.HasPrefix(comment, ipsetCommentPrefix) && m.excluded(matcher.Normalize(domain))
-			})
-			if err != nil {
-				return err
-			}
 		}
 	}
 	return nil

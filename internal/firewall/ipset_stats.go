@@ -15,7 +15,7 @@ func ManagedIpsetCounts() (v4, v6 int64) {
 		return 0, 0
 	}
 	for _, name := range strings.Fields(string(out)) {
-		if !strings.HasPrefix(name, defaultTag+"-") {
+		if !strings.HasPrefix(name, defaultTag+"-") && !strings.HasPrefix(name, staticPrefix) {
 			continue
 		}
 		n := ipsetEntryCount(name)

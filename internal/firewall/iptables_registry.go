@@ -116,17 +116,8 @@ func (i *IptablesManager) PrepareXrayChain(chain string, port int, ifaces []stri
 	if err != nil {
 		return ChainSpec{}, XrayRouteState{}, err
 	}
-	if err := ensureManagedIPSet(ipsetName, false, i.entryTimeout); err != nil {
+	if err := i.EnsureMarkIPSets(ipsetName); err != nil {
 		return ChainSpec{}, XrayRouteState{}, err
-	}
-	if i.ipv6Enabled {
-		ipsetName6, err := IpsetName6FromBase(ipsetName)
-		if err != nil {
-			return ChainSpec{}, XrayRouteState{}, err
-		}
-		if err := ensureManagedIPSet(ipsetName6, true, i.entryTimeout); err != nil {
-			return ChainSpec{}, XrayRouteState{}, err
-		}
 	}
 
 	spec := ChainSpec{IPSetName: ipsetName, Port: port, Ifaces: append([]string(nil), ifaces...)}

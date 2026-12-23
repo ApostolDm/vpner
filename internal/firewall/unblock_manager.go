@@ -267,8 +267,8 @@ func (m *UnblockManager) loadFromFile() (*VPNRulesConfig, error) {
 	return config, nil
 }
 
-// SetGroupObserver installs a startup callback. It runs under mu before
-// publishing the first rule of a group or retiring its last rule.
+// The observer installs kernel sets before a group becomes visible to DNS.
+// Run it again on a full sync in case the router flushed set membership.
 func (m *UnblockManager) SetGroupObserver(fn func([]RuleGroup) error) {
 	m.onGroupsChanged = fn
 }
@@ -597,6 +597,11 @@ func (m *UnblockManager) ResyncStaticEntries() (int, error) {
 			}
 		}
 	}
+	if m.onGroupsChanged != nil {
+		if err := m.onGroupsChanged(m.groupsLocked()); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return count, errors.Join(errs...)
 }
 
@@ -605,28 +610,24 @@ func (m *UnblockManager) restoreStaticSet(typ, chain string, entries []string, i
 	if err != nil {
 		return 0, err
 	}
+	name = staticSet(name)
 	unlock := m.registry.LockSet(name)
 	defer unlock()
-	set, err := m.registry.EnsureKernelFamily(name, family)
-	if err != nil {
+	if err := ensureManagedIPSet(name, ipv6, 0); err != nil {
 		return 0, err
 	}
+	set := IPSet{Name: name, Family: family}
 
 	// A restore may apply only a prefix on error. Retry idempotently so
 	// valid addresses remain protected and the sync count stays accurate.
-	batchErr := set.BulkAddComment(entries, "", 0)
-	if batchErr != nil {
-		logx.Warnf("retrying static rules individually: %v", batchErr)
-	}
 	var errs []error
-	for _, entry := range entries {
-		if batchErr != nil {
+	if err := set.BulkAddComment(entries, "", 0); err != nil {
+		logx.Warnf("retrying static rules individually: %v", err)
+		for _, entry := range entries {
 			if err := set.Add(entry, 0); err != nil {
 				errs = append(errs, err)
-				continue
 			}
 		}
-		m.registry.RegisterStaticEntry(name, normalizeStaticEntry(entry, ipv6))
 	}
 	if m.ipsetDebug {
 		logx.Infof("ipset %s: restored %d static rules", name, len(entries)-len(errs))
@@ -639,23 +640,10 @@ func (m *UnblockManager) removeStaticSet(typ, chain string, entries []string, v6
 	if err != nil {
 		return err
 	}
+	name = staticSet(name)
 	unlock := m.registry.LockSet(name)
 	defer unlock()
-	if err := removeEntries(name, entries); err != nil {
-		return err
-	}
-	m.registry.ClearRefreshByPrefix(refreshKey(name, ""))
-	for _, pattern := range entries {
-		m.registry.UnregisterStaticEntry(name, normalizeStaticEntry(pattern, v6))
-	}
-	return nil
-}
-
-func normalizeStaticEntry(pattern string, isV6 bool) string {
-	if isV6 {
-		return strings.TrimSuffix(pattern, "/128")
-	}
-	return strings.TrimSuffix(pattern, "/32")
+	return removeEntries(name, entries)
 }
 
 type ruleRef struct {

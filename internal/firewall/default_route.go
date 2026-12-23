@@ -385,6 +385,10 @@ func (i *IptablesManager) buildDefaultChain(f ipFamily, spec defaultSpec) error 
 	for attempt := 0; attempt < runRetryAttempts; attempt++ {
 		b := newBatch(f.iptablesCmd, spec.table)
 		b.Add(":" + chainDefault + " - [0:0]")
+		// An unavailable domain route must not fall through to a different VPN.
+		if i.guard.enabled {
+			b.Add("-A " + chainDefault + " -m set --match-set " + domainList(f.iptablesCmd == familyV6.iptablesCmd) + " dst -j RETURN")
+		}
 		if i.hasExclude {
 			name, _ := directSet(f)
 			b.Add("-A " + chainDefault + " -m set --match-set " + name + " dst -j RETURN")

@@ -178,7 +178,6 @@ func (m *IpRuleManager) fastAdd(vpnType, chainName, rule, domain string, resolve
 	if err != nil {
 		return false, fmt.Errorf("failed to prepare ipset %q: %w", ipsetName, err)
 	}
-	resolved = m.filterStaticEntries(ipsetName, resolved)
 	if m.ipsetDebug {
 		for _, ip := range resolved {
 			logx.Infof("ipset add: set=%s entry=%s reason=answer domain=%s rule=%s timeout=%d", ipsetName, ip, domain, rule, m.entryTimeout)
@@ -222,17 +221,6 @@ func (m *IpRuleManager) obtainSet(ipsetName, family string, ensureKernel bool) (
 		return m.registry.EnsureKernelFamily(ipsetName, family)
 	}
 	return m.registry.ObtainOrCreateFamily(ipsetName, family)
-}
-
-func (m *IpRuleManager) filterStaticEntries(ipsetName string, resolved []string) []string {
-	out := resolved[:0]
-	for _, ip := range resolved {
-		if m.registry.IsStaticEntry(ipsetName, ip) {
-			continue
-		}
-		out = append(out, ip)
-	}
-	return out
 }
 
 func refreshKey(ipsetName, comment string) string {
@@ -291,7 +279,7 @@ func (m *IpRuleManager) sweepLegacyEntries(ipsetName string) error {
 	unlock := m.registry.LockSet(ipsetName)
 	defer unlock()
 
-	entries, err := listEntriesWithComments(ipsetName, "")
+	entries, err := listSetEntries(ipsetName, "")
 	if err != nil {
 		return fmt.Errorf("legacy sweep list %s: %w", ipsetName, err)
 	}
@@ -396,13 +384,13 @@ func (m *IpRuleManager) syncResolvedIPs(vpnType, chainName, rule, domain string,
 	if err != nil {
 		return fmt.Errorf("failed to prepare ipset %q: %w", ipsetName, err)
 	}
-	entries, err := listEntriesWithComments(ipsetName, domain)
+	entries, err := listSetEntries(ipsetName, domain)
 	if err != nil {
 		return fmt.Errorf("failed to list ipset entries for %q: %w", domain, err)
 	}
 	var existing, legacy []string
 	for _, entry := range entries {
-		if (entry.Comment != comment && entry.Comment != domain) || m.registry.IsStaticEntry(ipsetName, entry.Entry) {
+		if entry.Comment != comment && entry.Comment != domain {
 			continue
 		}
 		if entry.Comment == comment {
@@ -435,9 +423,6 @@ func (m *IpRuleManager) syncResolvedIPs(vpnType, chainName, rule, domain string,
 	var missing []string
 	for ip := range resolvedSet {
 		if _, ok := existingSet[ip]; ok {
-			continue
-		}
-		if m.registry.IsStaticEntry(ipsetName, ip) {
 			continue
 		}
 		if m.ipsetDebug {
@@ -490,13 +475,13 @@ func (m *IpRuleManager) syncResolvedIPs(vpnType, chainName, rule, domain string,
 }
 
 func removeMatchingEntries(registry *IPSetRegistry, name string, debug bool, match func(string) bool) error {
-	entries, err := listEntriesWithComments(name, "")
+	entries, err := listSetEntries(name, "")
 	if err != nil {
 		return err
 	}
 	var stale []string
 	for _, entry := range entries {
-		if entry.Comment == "" || !match(entry.Comment) || registry.IsStaticEntry(name, entry.Entry) {
+		if entry.Comment == "" || !match(entry.Comment) {
 			continue
 		}
 		if debug {

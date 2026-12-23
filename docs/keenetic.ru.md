@@ -33,7 +33,7 @@ vpnerctl --version
 
 Если клиент уже был установлен отдельно, выполните `command -v vpnerctl`. Если путь отличается от `/opt/bin/vpnerctl`, запускайте встроенный клиент по полному пути, например `/opt/bin/vpnerctl status`.
 
-Пакет устанавливает зависимости `xray-core`, `ipset` и `iptables`. Проверьте, что доступна команда `ip`. На роутере с IPv6 для Kill Switch также нужны `ip6tables`, `ip6tables-save` и `ip6tables-restore`.
+Пакет устанавливает зависимости `xray-core`, `ipset` и `iptables`. Нужны команда `ip` и поддержка `ipset list:set` в ядре роутера для приоритета доменов. На роутере с IPv6 для Kill Switch также нужны `ip6tables`, `ip6tables-save` и `ip6tables-restore`.
 
 Настройки хранятся в `/opt/etc/vpner/vpner.yaml`. В [стандартном файле](../vpner.yaml) выбрана сеть `br0`. Если устройства подключены к другой сети, укажите её интерфейс в `network.lan-interfaces`.
 

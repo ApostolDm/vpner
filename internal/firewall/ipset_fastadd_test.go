@@ -164,41 +164,11 @@ func TestLegacySweepBeginsOnce(t *testing.T) {
 	}
 }
 
-func TestStaticEntryRegistry(t *testing.T) {
-	t.Parallel()
-
-	r := NewIPSetRegistry()
-	r.RegisterStaticEntry("vpnx_test", "203.0.113.5")
-	if !r.IsStaticEntry("vpnx_test", "203.0.113.5") {
-		t.Fatal("registered static entry must be reported")
-	}
-	if r.IsStaticEntry("vpnx_other", "203.0.113.5") {
-		t.Fatal("static entries are per set")
-	}
-
-	m := NewIpRuleManager(nil, RuleRuntimeOptions{IPSetEntryTimeout: 3600}, r)
-	got := m.filterStaticEntries("vpnx_test", []string{"203.0.113.5", "203.0.113.6"})
-	if len(got) != 1 || got[0] != "203.0.113.6" {
-		t.Fatalf("static entry must be filtered from DNS adds: %v", got)
-	}
-
-	r.UnregisterStaticEntry("vpnx_test", "203.0.113.5")
-	if r.IsStaticEntry("vpnx_test", "203.0.113.5") {
-		t.Fatal("unregistered static entry must be gone")
-	}
-}
-
-func TestNormalizeStaticEntry(t *testing.T) {
-	t.Parallel()
-
-	if got := normalizeStaticEntry("1.2.3.4/32", false); got != "1.2.3.4" {
-		t.Fatalf("host CIDR must normalize: %q", got)
-	}
-	if got := normalizeStaticEntry("10.0.0.0/8", false); got != "10.0.0.0/8" {
-		t.Fatalf("real CIDR must stay intact: %q", got)
-	}
-	if got := normalizeStaticEntry("2001:db8::1/128", true); got != "2001:db8::1" {
-		t.Fatalf("v6 host CIDR must normalize: %q", got)
+func TestDomainAndStaticSetsAreDistinct(t *testing.T) {
+	for _, name := range []string{"vpner-Wireguard-ee", "vpner-Wireguard-ee-6", "vpner-" + strings.Repeat("x", maxIpsetNameLen-6)} {
+		if got := staticSet(name); got == name || len(got) > maxIpsetNameLen || !strings.HasSuffix(got, name[6:]) {
+			t.Fatalf("bad static set for %s: %s", name, got)
+		}
 	}
 }
 

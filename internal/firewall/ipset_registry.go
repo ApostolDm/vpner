@@ -26,21 +26,17 @@ type IPSetRegistry struct {
 	refreshMu   sync.Mutex
 	refreshSeen map[string]refreshRecord
 
-	staticMu      sync.Mutex
-	staticEntries map[string]map[string]struct{}
-
 	opMu    sync.Mutex
 	opLocks map[string]*sync.Mutex
 }
 
 func NewIPSetRegistry() *IPSetRegistry {
 	return &IPSetRegistry{
-		sets:          make(map[string]*IPSet),
-		legacySwept:   make(map[string]bool),
-		staleCounts:   make(map[string]map[string]int),
-		refreshSeen:   make(map[string]refreshRecord),
-		staticEntries: make(map[string]map[string]struct{}),
-		opLocks:       make(map[string]*sync.Mutex),
+		sets:        make(map[string]*IPSet),
+		legacySwept: make(map[string]bool),
+		staleCounts: make(map[string]map[string]int),
+		refreshSeen: make(map[string]refreshRecord),
+		opLocks:     make(map[string]*sync.Mutex),
 	}
 }
 
@@ -172,35 +168,6 @@ func (r *IPSetRegistry) ClearRefreshByPrefix(prefix string) {
 			delete(r.refreshSeen, key)
 		}
 	}
-}
-
-func (r *IPSetRegistry) RegisterStaticEntry(set, entry string) {
-	r.staticMu.Lock()
-	defer r.staticMu.Unlock()
-	entries, ok := r.staticEntries[set]
-	if !ok {
-		entries = make(map[string]struct{})
-		r.staticEntries[set] = entries
-	}
-	entries[entry] = struct{}{}
-}
-
-func (r *IPSetRegistry) UnregisterStaticEntry(set, entry string) {
-	r.staticMu.Lock()
-	defer r.staticMu.Unlock()
-	if entries, ok := r.staticEntries[set]; ok {
-		delete(entries, entry)
-		if len(entries) == 0 {
-			delete(r.staticEntries, set)
-		}
-	}
-}
-
-func (r *IPSetRegistry) IsStaticEntry(set, entry string) bool {
-	r.staticMu.Lock()
-	defer r.staticMu.Unlock()
-	_, ok := r.staticEntries[set][entry]
-	return ok
 }
 
 func (r *IPSetRegistry) LockSet(name string) func() {

@@ -33,7 +33,7 @@ The bundled `/opt/bin/vpnerctl` links to the service executable. Update it throu
 
 If you previously installed the client separately, run `command -v vpnerctl`. If it shows a path other than `/opt/bin/vpnerctl`, use the full path to run the bundled client, for example `/opt/bin/vpnerctl status`.
 
-The package pulls in `xray-core`, `ipset` and `iptables`. Check that the `ip` command is available. On routers with IPv6 support, the kill switch also needs `ip6tables`, `ip6tables-save` and `ip6tables-restore`.
+The package pulls in `xray-core`, `ipset` and `iptables`. It requires the `ip` command and kernel support for `ipset list:set` to prioritize domains. On routers with IPv6 support, the kill switch also needs `ip6tables`, `ip6tables-save` and `ip6tables-restore`.
 
 Settings live in `/opt/etc/vpner/vpner.yaml`. The [default file](../vpner.yaml) selects `br0`. If your devices use another network, add its interface to `network.lan-interfaces`.
 

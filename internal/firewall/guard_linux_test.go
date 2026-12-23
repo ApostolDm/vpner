@@ -56,18 +56,28 @@ func TestGuardNetns(t *testing.T) {
 	const direct = "203.0.113.2"
 	const protected = "203.0.113.3"
 	var session *net.UDPConn
+	checkTCP := false
 	expect := func(ip, want string) {
 		t.Helper()
 		command("iptables -Z")
-		c := session
-		if c == nil {
-			var err error
-			c, err = net.DialUDP("udp", &net.UDPAddr{IP: net.ParseIP("192.0.2.2")}, &net.UDPAddr{IP: net.ParseIP(ip), Port: 443})
+		if checkTCP {
+			// Only the SYN matters. The fake egress drops all packets.
+			d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.2")}, Timeout: 50 * time.Millisecond}
+			if c, err := d.Dial("tcp4", ip+":443"); err == nil {
+				c.Close()
+				t.Fatal("unexpected TCP connection")
+			}
+		} else {
+			c := session
+			if c == nil {
+				var err error
+				c, err = net.DialUDP("udp", &net.UDPAddr{IP: net.ParseIP("192.0.2.2")}, &net.UDPAddr{IP: net.ParseIP(ip), Port: 443})
+				must(err)
+				defer c.Close()
+			}
+			_, err := c.Write([]byte("test"))
 			must(err)
-			defer c.Close()
 		}
-		_, err := c.Write([]byte("test"))
-		must(err)
 		var counters string
 		for attempt := 0; attempt < 30; attempt++ {
 			counters = command("iptables -nvxL")
@@ -106,14 +116,14 @@ func TestGuardNetns(t *testing.T) {
 		t.Fatal("IPv6 filter and DNS policy disagree")
 	}
 	rules.SetGroupObserver(m.SetProtectedGroups)
-	reg := NewIPSetRegistry()
+	reg := rules.registry
 	reg.SetEntryTimeout(3600)
 	dns := NewIpRuleManager(rules, RuleRuntimeOptions{KillSwitch: true, Exclude: []string{"cp.demo.test"}, IPSetEntryTimeout: 3600}, reg)
 	previous := NewIpRuleManager(rules, RuleRuntimeOptions{IPSetEntryTimeout: 3600}, reg)
 	prepared := func(_ bool, err error) { t.Helper(); must(err) }
 	prepared(previous.PrepareAnswers(previous.Policy("cp.demo.test"), []net.IP{net.ParseIP(direct)}))
 	expect(direct, "blocked")
-	must(dns.PruneExcluded(rules.Groups()))
+	must(dns.ReconcileDNS(rules.Groups()))
 	prepared(dns.PrepareAnswers(dns.Policy("CP.Demo.TEST."), []net.IP{net.ParseIP(direct)}))
 	prepared(dns.PrepareAnswers(dns.Policy("www.demo.test"), []net.IP{net.ParseIP(protected)}))
 	expect(protected, "blocked")
@@ -192,6 +202,96 @@ func TestGuardNetns(t *testing.T) {
 	expect(protected, "blocked")
 	must(rules.DelRule("Xray", "xray1", protected))
 	expect(protected, "wan")
+
+	// A second tunnel owns domains on the first tunnel's CDN. Neither the
+	// order of PREROUTING jumps nor a missing route may send them to tun0.
+	command("ip link add tun1 type dummy")
+	command("ip link set tun1 up")
+	command("iptables -A FORWARD -i br0 -o tun1 -j DROP")
+	const ee, kz = "vpner-Wireguard-ee", "vpner-Wireguard-kz"
+	const cdn, host, neighbor = "203.0.113.11", "198.51.100.2", "203.0.113.12"
+	must(rules.AddRule("Wireguard", "ee", "203.0.113.0/24"))
+	must(rules.AddRule("Wireguard", "ee", host))
+	must(m.AddMarkRoute(vpnkind.WireGuard, ee, []string{"br0"}, "tun0"))
+	must(rules.AddRule("Wireguard", "kz", "*.chatgpt.com"))
+	must(rules.AddRule("Wireguard", "kz", "claude.ai"))
+	must(m.AddMarkRoute(vpnkind.WireGuard, kz, []string{"br0"}, "tun1"))
+	expect(cdn, "tun0")
+	expect(host, "tun0")
+
+	// Simulate an in-place upgrade from mixed sets. A cached answer for
+	// a moved rule must follow the new owner even before the next query.
+	command("ipset add " + ee + " 203.0.113.0/24 timeout 0")
+	command("ipset add " + ee + " " + host + " timeout 0")
+	command("ipset add " + ee + " " + cdn + " comment vpner|rule=*.chatgpt.com|domain=www.chatgpt.com")
+	must(dns.ReconcileDNS(rules.Groups()))
+	expect(cdn, "tun1")
+	expect(neighbor, "tun0")
+	expect(host, "tun0")
+	command("ipset flush " + kz)
+	expect(cdn, "tun0")
+	must(rules.restoreStaticRules())
+	prepared(dns.PrepareAnswers(dns.Policy("www.chatgpt.com"), []net.IP{net.ParseIP(cdn)}))
+	prepared(dns.PrepareAnswers(dns.Policy("claude.ai"), []net.IP{net.ParseIP(host)}))
+	expect(cdn, "tun1")
+	expect(host, "tun1")
+	expect(neighbor, "tun0")
+	checkTCP = true
+	expect(cdn, "tun1")
+	expect(host, "tun1")
+	expect(neighbor, "tun0")
+	checkTCP = false
+	command("ipset flush vpn-domains")
+	if m.RoutingIntact() {
+		t.Fatal("empty domain list went undetected")
+	}
+	must(rules.restoreStaticRules())
+	if !m.RoutingIntact() {
+		t.Fatal("domain list was not repaired")
+	}
+	expect(cdn, "tun1")
+	must(m.RemoveMarkRoute(ee))
+	must(m.AddMarkRoute(vpnkind.WireGuard, ee, []string{"br0"}, "tun0"))
+	m.RestoreRouting(tableMangle, true, false)
+	expect(cdn, "tun1")
+	expect(host, "tun1")
+	must(m.RemoveMarkRoute(kz))
+	expect(cdn, "blocked")
+	expect(host, "blocked")
+	_, err = m.SetDefaultTarget(vpnkind.WireGuard, ee)
+	must(err)
+	expect(cdn, "blocked")
+	must(m.ClearDefaultTarget())
+	must(rules.DelRule("Wireguard", "kz", "*.chatgpt.com"))
+	expect(cdn, "tun0")
+	expect(host, "blocked")
+	must(rules.DelChain("Wireguard", "kz"))
+	expect(host, "tun0")
+
+	// Priority is independent of both kill switch and CONNMARK support.
+	must(m.ConfigurePolicy(false, false, rules.Groups()))
+	off := false
+	m.connmarkV4 = &off
+	must(rules.AddRule("Wireguard", "kz", "claude.ai"))
+	must(m.AddMarkRoute(vpnkind.WireGuard, kz, []string{"br0"}, "tun1"))
+	m.RestoreRouting(tableMangle, true, false)
+	prepared(dns.PrepareAnswers(dns.Policy("claude.ai"), []net.IP{net.ParseIP(host)}))
+	expect(host, "tun1")
+	expect(neighbor, "tun0")
+	command("ipset del " + kz + " " + host)
+	expect(host, "tun0")
+
+	// REDIRECT runs in nat after the WireGuard marks in mangle. It must
+	// also respect a domain routed through an interface VPN.
+	const shared = "198.51.100.45"
+	must(rules.AddRule("Xray", "xray1", "198.51.100.32/27"))
+	must(m.ApplyXray("xray1", listener.Addr().(*net.TCPAddr).Port))
+	tcp, err = dialer.Dial("tcp4", shared+":443")
+	must(err)
+	tcp.Close()
+	prepared(dns.PrepareAnswers(dns.Policy("claude.ai"), []net.IP{net.ParseIP(shared)}))
+	checkTCP = true
+	expect(shared, "tun1")
 }
 
 func TestIPSetNetns(t *testing.T) {
@@ -229,12 +329,12 @@ func TestIPSetNetns(t *testing.T) {
 	rules.rebuildIndexLocked()
 	n, err := rules.ResyncStaticEntries()
 	must(err)
-	if n != 3 || !rules.registry.IsStaticEntry(name, "192.0.2.1") {
+	if n != 3 {
 		t.Fatalf("static rules not registered: %d", n)
 	}
-	has(name, "192.0.2.1", true)
-	has(name, "198.51.100.0/24", true)
-	has(name+"-6", "2001:db8::1", true)
+	has(staticSet(name), "192.0.2.1", true)
+	has(staticSet(name), "198.51.100.0/24", true)
+	has(staticSet(name+"-6"), "2001:db8::1", true)
 	m := NewIpRuleManager(rules, rules.RuntimeOptions(), rules.registry)
 	const host = "a.lab"
 	answer := func(ip string, pending bool) []net.IP {
@@ -263,8 +363,10 @@ func TestIPSetNetns(t *testing.T) {
 	must(m.SyncFromAnswers(host, answer(next, true)))
 	answer(next, false)
 	must(exec.Command("ipset", "flush", name).Run())
+	must(exec.Command("ipset", "flush", staticSet(name)).Run())
 	must(rules.restoreStaticRules())
-	has(name, "192.0.2.1", true)
+	has(staticSet(name), "192.0.2.1", true)
+	has(name, "192.0.2.1", false)
 	must(m.SyncFromAnswers(host, answer(next, true)))
 	has(name, next, true)
 	must(exec.Command("ipset", "add", name, "203.0.113.8", "comment", "other").Run())
@@ -272,7 +374,8 @@ func TestIPSetNetns(t *testing.T) {
 	must(rules.DelChain("Wireguard", "lab"))
 	has(name, next, false)
 	has(name, "192.0.2.1", false)
-	has(name+"-6", "2001:db8::1", false)
+	has(staticSet(name), "192.0.2.1", false)
+	has(staticSet(name+"-6"), "2001:db8::1", false)
 	has(name, "203.0.113.8", true)
 	has(name, "203.0.113.9", false)
 }
