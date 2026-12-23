@@ -90,7 +90,7 @@ func TestMatchDomainUsesIndexAfterMutations(t *testing.T) {
 	if typ, chain, rule, ok := mgr.MatchDomain("www.netflix.com"); !ok || typ != vpnkind.Xray.String() || chain != "xray1" || rule != "*.netflix.com" {
 		t.Fatalf("wildcard match = %s/%s/%s ok=%v", typ, chain, rule, ok)
 	}
-	if typ, chain, _, ok := mgr.MatchDomain("exact.example.org"); !ok || typ != vpnkind.OpenVPN.String() || chain != "ovpn0" {
+	if typ, chain, _, ok := mgr.MatchDomain("Exact.Example.ORG."); !ok || typ != vpnkind.OpenVPN.String() || chain != "ovpn0" {
 		t.Fatalf("exact match = %s/%s ok=%v", typ, chain, ok)
 	}
 	if _, _, _, ok := mgr.MatchDomain("other.example.org"); ok {

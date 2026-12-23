@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/base64"
 	"net/url"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -22,7 +23,7 @@ func TestParseLinkTrojanWithStream(t *testing.T) {
 	if ob["protocol"] != "trojan" {
 		t.Fatalf("protocol = %v", ob["protocol"])
 	}
-	server := ob["settings"].(jobj)["servers"].([]jobj)[0]
+	server := ob["settings"].(jobj)
 	if server["password"] != "p@ss" || server["address"] != "example.com" || server["port"] != 443 {
 		t.Fatalf("unexpected trojan server: %#v", server)
 	}
@@ -68,9 +69,9 @@ func TestVLESSXHTTPExtraAndFinalMask(t *testing.T) {
 	}
 
 	ob := buildOutbound(l)
-	users := ob["settings"].(jobj)["vnext"].([]jobj)[0]["users"].([]jobj)
-	if users[0]["encryption"] != "mlkem768x25519plus.native.1rtt.key" {
-		t.Fatalf("vless encryption lost: %#v", users[0])
+	settings := ob["settings"].(jobj)
+	if settings["encryption"] != "mlkem768x25519plus.native.1rtt.key" {
+		t.Fatalf("vless encryption lost: %#v", settings)
 	}
 	stream := ob["streamSettings"].(jobj)
 	if stream["network"] != "xhttp" {
@@ -197,7 +198,7 @@ func TestShadowsocksObfsHTTPPluginBecomesTCPHeader(t *testing.T) {
 		t.Fatalf("ParseLink: %v", err)
 	}
 	ob := buildOutbound(l)
-	server := ob["settings"].(jobj)["servers"].([]jobj)[0]
+	server := ob["settings"].(jobj)
 	if _, has := server["plugin"]; has {
 		t.Fatal("xray has no SIP003 plugins: plugin must not be emitted")
 	}
@@ -459,7 +460,7 @@ func TestSecurityInferredFromRealityAndSNI(t *testing.T) {
 }
 
 func TestCreateRejectsConfigXrayCannotLoad(t *testing.T) {
-	if err := checkXrayBinary(); err != nil {
+	if _, err := exec.LookPath("xray"); err != nil {
 		t.Skipf("xray binary unavailable: %v", err)
 	}
 	mgr, err := newManager(t.TempDir(), false)

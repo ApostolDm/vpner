@@ -2,6 +2,8 @@ package resolver
 
 import (
 	"net"
+	"net/netip"
+	"slices"
 )
 
 func cloneIPs(ips []net.IP) []net.IP {
@@ -10,21 +12,20 @@ func cloneIPs(ips []net.IP) []net.IP {
 		if ip == nil {
 			continue
 		}
-		cp := make(net.IP, len(ip))
-		copy(cp, ip)
-		out = append(out, cp)
+		out = append(out, slices.Clone(ip))
 	}
 	return out
 }
 
 func dedupeIPs(ips []net.IP) []net.IP {
-	seen := make(map[string]struct{}, len(ips))
+	seen := make(map[netip.Addr]struct{}, len(ips))
 	out := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		if ip == nil {
+		key, ok := netip.AddrFromSlice(ip)
+		if !ok {
 			continue
 		}
-		key := ip.String()
+		key = key.Unmap()
 		if _, ok := seen[key]; ok {
 			continue
 		}

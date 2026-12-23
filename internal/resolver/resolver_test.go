@@ -8,6 +8,16 @@ import (
 	"github.com/ApostolDmitry/vpner/internal/conf"
 )
 
+func TestCacheRefreshKeepsOtherHost(t *testing.T) {
+	r := &Upstream{config: conf.UpstreamConfig{MaxCacheEntries: 2}, cache: make(map[string]cachedEntry)}
+	for _, host := range []string{"a.test", "b.test", "b.test", "a.test"} {
+		r.storeCache(host, []net.IP{net.IPv4(192, 0, 2, 1)}, time.Minute)
+	}
+	if len(r.cache) != 2 {
+		t.Fatal("refresh evicted a different host")
+	}
+}
+
 func TestNormalizeConfigDefaults(t *testing.T) {
 	t.Parallel()
 

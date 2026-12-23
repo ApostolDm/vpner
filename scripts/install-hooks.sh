@@ -3,27 +3,27 @@ set -e
 
 PREFIX="${PREFIX:-/opt}"
 HOOK_NAME="${HOOK_NAME:-50-vpner}"
-DEBUG="${DEBUG:-1}"
+DEBUG="${DEBUG:-0}"
+DESTDIR="${DESTDIR:-}"
 LOG="${LOG:-$PREFIX/var/log/vpner-hooks.log}"
-NDM="$PREFIX/etc/ndm"
+NDM="$DESTDIR$PREFIX/etc/ndm"
 BIN="$PREFIX/etc/vpner/vpnerhookcli"
 SOCK="/tmp/vpner.sock"
 
-if [ ! -x "$BIN" ]; then
+if [ -z "$DESTDIR" ] && [ ! -x "$BIN" ]; then
 	echo "WARNING: $BIN not found or not executable." >&2
 	echo "         Hooks will be created but do nothing until vpnerhookcli is installed there." >&2
 fi
 
-mkdir -p "$(dirname "$LOG")"
+if [ "$DEBUG" = 1 ]; then mkdir -p "$DESTDIR$(dirname "$LOG")"; fi
 
 emit_log_block() {
 	[ "$DEBUG" = "1" ] || return 0
 	cat >> "$2" <<EOF
 {
-  echo "===== \$(date) hook=$1 args=[\$*] ====="
-  env
-  echo
-} >> $LOG 2>&1
+  echo "===== \$(date) hook=$1 ====="
+  echo "type=\${type} table=\${table} interface=\${id}"
+} >> "$LOG" 2>&1
 EOF
 }
 
@@ -74,6 +74,8 @@ chmod 755 \
 
 rm -f "$NDM/iflayerchanged.d/$HOOK_NAME"
 
+[ -z "$DESTDIR" ] || exit 0
+
 echo "Recreated vpner hooks:"
 for d in netfilter.d ifstatechanged.d ifipchanged.d ifip6changed.d; do
 	echo "  $NDM/$d/$HOOK_NAME"
@@ -81,7 +83,7 @@ done
 
 if [ "$DEBUG" = "1" ]; then
 	echo
-	echo "DEBUG logging is ON. Every trigger appends its env to:"
+	echo "DEBUG logging is ON. Hook events are written to"
 	echo "  $LOG"
 	echo "Watch it live with:  tail -f $LOG"
 	echo "Turn it off later with:  DEBUG=0 sh install-hooks.sh"

@@ -4,34 +4,34 @@
 
 Убедитесь, что на роутере установлен Entware и вы можете подключиться по SSH. Сначала настройте и проверьте VPN в Keenetic или подготовьте ссылку Xray.
 
-## 1. Подберите два файла
+## 1. Выберите один пакет
 
-Войдите по SSH в **консоль Entware** и узнайте архитектуру роутера.
+В **консоли Entware** на роутере выполните `opkg print-architecture`. В [релизах vpner](https://github.com/ApostolDm/vpner/releases) найдите файл с такой же архитектурой перед `.ipk`. Если указаны и `aarch64-3.10`, и `aarch64-3.10_kn`, выбирайте вариант с `_kn`.
 
-```sh
-opkg print-architecture
-```
+**Для первой установки рекомендуем `vpnerd-cli`.** В нём уже есть команда `vpnerctl`, которая понадобится в инструкции.
 
-Откройте [релизы vpner](https://github.com/ApostolDm/vpner/releases). Из одной версии возьмите пакет службы `vpnerd` и программу управления `vpnerctl`. Они распространяются отдельно.
-
-| В выводе opkg | Окончание имени пакета | Программа управления |
+| Начало имени файла | Содержимое | Когда выбрать |
 | --- | --- | --- |
-| `aarch64-3.10` | `_aarch64-3.10.ipk` | `vpnerctl-linux-arm64` |
-| `aarch64-3.10_kn` | `_aarch64-3.10_kn.ipk` | `vpnerctl-linux-arm64` |
-| `mipsel-3.4` | `_mipsel-3.4.ipk` | [Сборка для mipsle](development.ru.md#vpnerctl) |
-| `mips-3.4` | `_mips-3.4.ipk` | [Сборка для mips](development.ru.md#vpnerctl) |
+| `vpnerd-cli_` | Служба и клиент | Обычная установка |
+| `vpnerd-cli-upx_` | Служба и клиент, сжатые UPX | Мало места на роутере |
+| `vpnerd_` | Только служба | Клиент установлен отдельно |
+| `vpnerd-upx_` | Только служба, сжатая UPX | Клиент уже есть, места мало |
 
-Скопируйте оба файла на роутер под именами `/tmp/vpnerd.ipk` и `/tmp/vpnerctl`.
+UPX экономит место после установки. Сам архив IPK может оказаться чуть больше, а запуск команд и обработчиков событий займёт больше времени.
 
-## 2. Установите файлы в Entware
+## 2. Установите пакет в Entware
+
+Скопируйте выбранный файл на роутер под именем `/tmp/vpnerd.ipk` и выполните команды в Entware.
 
 ```sh
 opkg update
 opkg install /tmp/vpnerd.ipk
-cp /tmp/vpnerctl /opt/bin/vpnerctl
-chmod 755 /opt/bin/vpnerctl
 vpnerctl --version
 ```
+
+В пакетах с клиентом `/opt/bin/vpnerctl` ссылается на службу. Для обновления используйте IPK. Копирование другого файла поверх этой ссылки может повредить службу. Если вы выбрали пакет без клиента, установите [отдельный vpnerctl](development.ru.md#vpnerctl) перед проверкой версии.
+
+Если клиент уже был установлен отдельно, выполните `command -v vpnerctl`. Если путь отличается от `/opt/bin/vpnerctl`, запускайте встроенный клиент по полному пути, например `/opt/bin/vpnerctl status`.
 
 Пакет устанавливает зависимости `xray-core`, `ipset` и `iptables`. Проверьте, что доступна команда `ip`. На роутере с IPv6 для Kill Switch также нужны `ip6tables`, `ip6tables-save` и `ip6tables-restore`.
 
@@ -66,14 +66,16 @@ vpnerctl status
 
 ## Как обновить vpner
 
-Проверьте доступную версию командой `vpnerctl update`. Для обновления службы и программы управления выполните в Entware эти команды.
+`vpnerctl update --apply` сохраняет выбранный вариант пакета, делает резервную копию настроек и перезапускает службу. Встроенный клиент обновляется вместе с ней. Для отдельного клиента добавьте `--cli`.
 
 ```sh
-vpnerctl update --apply --cli
+vpnerctl update --apply
 vpnerctl status
 vpnerctl route status
 ```
 
-Перед установкой vpner сохраняет копию настроек. Служба перезапустится. Если в релизе нет `vpnerctl` для вашей архитектуры, обновите его [вручную](development.ru.md#vpnerctl).
+Для смены варианта используйте `--variant plain`, `--variant cli`, `--variant upx` или `--variant cli-upx`. Например, для установки сжатого пакета с клиентом той же версии выполните `vpnerctl update --apply --variant cli-upx --force`. Переход на вариант без клиента удалит встроенную команду.
+
+Если старая версия `vpnerctl` не знает флаг `--variant`, установите выбранный IPK из шага 2 вручную. Для замены пакета той же версии выполните `opkg install --force-reinstall /tmp/vpnerd.ipk`, затем `/opt/etc/init.d/S95vpnerd start`.
 
 Обновление сохраняет рабочий конфиг. Если в нём отсутствует `network.kill-switch`, [защита при обрыве VPN](guide.ru.md#kill-switch) выключена.

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -97,8 +96,13 @@ type UnblockManager struct {
 type ruleIndex struct {
 	exact      map[string]ruleRef
 	wild       []ruleRef
-	byFragment map[string][]int
+	byFragment map[uint32][]int
 	short      []int
+}
+
+// Pack the three literal bytes into a fixed-size key for the wildcard index.
+func fragment(s string) uint32 {
+	return uint32(s[0])<<16 | uint32(s[1])<<8 | uint32(s[2])
 }
 
 func buildRuleIndex(conf *VPNRulesConfig) *ruleIndex {
@@ -133,7 +137,7 @@ func buildRuleIndex(conf *VPNRulesConfig) *ruleIndex {
 	// prefixes and TLDs don't collapse into one long list. Match still
 	// checks the full pattern and its anchors.
 	if len(idx.wild) >= 16 {
-		idx.byFragment = make(map[string][]int)
+		idx.byFragment = make(map[uint32][]int)
 		for i, ref := range idx.wild {
 			literal := strings.Trim(ref.value, "*")
 			if strings.HasPrefix(ref.value, "*.") {
@@ -144,9 +148,9 @@ func buildRuleIndex(conf *VPNRulesConfig) *ruleIndex {
 				idx.short = append(idx.short, i)
 				continue
 			}
-			key := literal[:3]
+			key := fragment(literal)
 			for j := 1; j+3 <= len(literal) && len(idx.byFragment[key]) > 0; j++ {
-				candidate := literal[j : j+3]
+				candidate := fragment(literal[j:])
 				if len(idx.byFragment[candidate]) < len(idx.byFragment[key]) {
 					key = candidate
 				}
@@ -182,7 +186,7 @@ func (idx *ruleIndex) matchWildcard(domain string) (ruleRef, bool) {
 	}
 	check(idx.short)
 	for i := 0; i+3 <= len(domain) && best > 0; i++ {
-		check(idx.byFragment[domain[i:i+3]])
+		check(idx.byFragment[fragment(domain[i:])])
 	}
 	if best == len(idx.wild) {
 		return ruleRef{}, false
@@ -366,7 +370,9 @@ func (m *UnblockManager) AddRule(vpnType, chainName, pattern string) error {
 	if err := matcher.Validate(pattern); err != nil {
 		return fmt.Errorf("invalid pattern: %w", err)
 	}
-	if isStaticPattern(pattern) && isIPv6Pattern(pattern) && !m.ipv6Enabled {
+	network := matcher.Network(pattern)
+	v6 := network.Addr().Is6()
+	if v6 && !m.ipv6Enabled {
 		return fmt.Errorf("ipv6 support is disabled")
 	}
 
@@ -383,16 +389,16 @@ func (m *UnblockManager) AddRule(vpnType, chainName, pattern string) error {
 	}
 	set[chainName] = append(set[chainName], pattern)
 	defer m.mu.Unlock()
-	static := isStaticPattern(pattern)
+	static := network.IsValid()
 	if static {
-		if err := m.applyStaticEntry(vpnType, chainName, pattern, true); err != nil {
+		if _, err := m.restoreStaticSet(vpnType, chainName, []string{pattern}, v6); err != nil {
 			m.cachedConf = prev
 			return err
 		}
 	}
 	err := m.commitLocked(prev, len(set[chainName]) == 1)
 	if err != nil && static {
-		return errors.Join(err, m.applyStaticEntry(vpnType, chainName, pattern, false))
+		return errors.Join(err, m.removeStaticSet(vpnType, chainName, []string{pattern}, v6))
 	}
 	return err
 }
@@ -438,7 +444,6 @@ func (m *UnblockManager) DelRule(vpnType, chainName, pattern string) error {
 	}
 
 	prev := m.cachedConf.Clone()
-	isStatic := isStaticPattern(pattern)
 	newList := make([]string, 0, len(ruleList)-1)
 	removed := false
 	for _, r := range ruleList {
@@ -467,8 +472,12 @@ func (m *UnblockManager) DelRule(vpnType, chainName, pattern string) error {
 	if err != nil {
 		return err
 	}
-	if isStatic {
-		return m.applyStaticEntry(vpnType, chainName, pattern, false)
+	if network := matcher.Network(pattern); network.IsValid() {
+		v6 := network.Addr().Is6()
+		if v6 && !m.ipv6Enabled {
+			return nil
+		}
+		return m.removeStaticSet(vpnType, chainName, []string{pattern}, v6)
 	}
 	if err := cleanupDomainEntries(m.registry, vpnType, chainName, []string{pattern}, m.ipv6Enabled, m.ipsetDebug); err != nil {
 		logx.Warnf("cleanup ipset entries for %s/%s failed: %v", vpnType, chainName, err)
@@ -519,10 +528,10 @@ func (m *UnblockManager) DelChain(vpnType, chainName string) error {
 
 func partitionRules(entries []string) (static [2][]string, domains []string) {
 	for _, rule := range entries {
-		switch {
-		case !isStaticPattern(rule):
+		switch network := matcher.Network(rule); {
+		case !network.IsValid():
 			domains = append(domains, rule)
-		case isIPv6Pattern(rule):
+		case network.Addr().Is6():
 			static[1] = append(static[1], rule)
 		default:
 			static[0] = append(static[0], rule)
@@ -539,9 +548,14 @@ func (m *UnblockManager) MatchDomain(domain string) (string, string, string, boo
 	if idx == nil {
 		return "", "", "", false
 	}
-	domain = matcher.Normalize(domain)
 	if ref, ok := idx.exact[domain]; ok {
 		return ref.vpnType, ref.chain, ref.value, true
+	}
+	if normalized := matcher.Normalize(domain); normalized != domain {
+		domain = normalized
+		if ref, ok := idx.exact[domain]; ok {
+			return ref.vpnType, ref.chain, ref.value, true
+		}
 	}
 	if ref, ok := idx.matchWildcard(domain); ok {
 		return ref.vpnType, ref.chain, ref.value, true
@@ -620,18 +634,6 @@ func (m *UnblockManager) restoreStaticSet(typ, chain string, entries []string, i
 	return len(entries) - len(errs), errors.Join(errs...)
 }
 
-func (m *UnblockManager) applyStaticEntry(vpnType, chainName, pattern string, add bool) error {
-	v6 := isIPv6Pattern(pattern)
-	if v6 && !m.ipv6Enabled {
-		return nil
-	}
-	if add {
-		_, err := m.restoreStaticSet(vpnType, chainName, []string{pattern}, v6)
-		return err
-	}
-	return m.removeStaticSet(vpnType, chainName, []string{pattern}, v6)
-}
-
 func (m *UnblockManager) removeStaticSet(typ, chain string, entries []string, v6 bool) error {
 	name, _, err := ipsetNameForFamily(typ, chain, v6)
 	if err != nil {
@@ -660,21 +662,4 @@ type ruleRef struct {
 	vpnType string
 	chain   string
 	value   string
-}
-
-func isStaticPattern(value string) bool {
-	if strings.Contains(value, "/") {
-		return matcher.IsCIDR(value)
-	}
-	return net.ParseIP(value) != nil
-}
-
-func isIPv6Pattern(value string) bool {
-	if ip := net.ParseIP(value); ip != nil {
-		return ip.To4() == nil
-	}
-	if _, netw, err := net.ParseCIDR(value); err == nil {
-		return netw.IP.To4() == nil
-	}
-	return false
 }

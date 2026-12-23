@@ -4,34 +4,34 @@
 
 You’ll need Entware and SSH access to the router. Set up and test your VPN in Keenetic first, or have an Xray link ready.
 
-## 1. Choose two files
+## 1. Choose one package
 
-Connect over SSH and check the router architecture in the **Entware shell**.
+Run `opkg print-architecture` in the router’s **Entware shell**. In [vpner releases](https://github.com/ApostolDm/vpner/releases), look for the matching architecture just before `.ipk`. If both `aarch64-3.10` and `aarch64-3.10_kn` appear, choose the one ending in `_kn`.
 
-```sh
-opkg print-architecture
-```
+**For a first install, choose `vpnerd-cli`.** It includes the `vpnerctl` command used in this guide.
 
-Open [vpner releases](https://github.com/ApostolDm/vpner/releases). Get the `vpnerd` service package and the separate `vpnerctl` command-line tool from the same release.
-
-| opkg output | Package name ends in | Command-line tool |
+| Filename starts with | Contents | Best for |
 | --- | --- | --- |
-| `aarch64-3.10` | `_aarch64-3.10.ipk` | `vpnerctl-linux-arm64` |
-| `aarch64-3.10_kn` | `_aarch64-3.10_kn.ipk` | `vpnerctl-linux-arm64` |
-| `mipsel-3.4` | `_mipsel-3.4.ipk` | [Build for mipsle](development.md#vpnerctl) |
-| `mips-3.4` | `_mips-3.4.ipk` | [Build for mips](development.md#vpnerctl) |
+| `vpnerd-cli_` | Service and CLI | Most installations |
+| `vpnerd-cli-upx_` | UPX-compressed service and CLI | Limited router storage |
+| `vpnerd_` | Service only | Separate CLI already installed |
+| `vpnerd-upx_` | UPX-compressed service only | Separate CLI and limited storage |
 
-Copy the files to the router as `/tmp/vpnerd.ipk` and `/tmp/vpnerctl`.
+UPX saves space after installation. The IPK download can be slightly larger, and commands and event hooks take longer to start.
 
-## 2. Install both files in Entware
+## 2. Install the package in Entware
+
+Copy the selected package to the router as `/tmp/vpnerd.ipk` and run the following in Entware.
 
 ```sh
 opkg update
 opkg install /tmp/vpnerd.ipk
-cp /tmp/vpnerctl /opt/bin/vpnerctl
-chmod 755 /opt/bin/vpnerctl
 vpnerctl --version
 ```
+
+The bundled `/opt/bin/vpnerctl` links to the service executable. Update it through the IPK. Copying another file over that link can overwrite the service. For service-only packages, install [vpnerctl separately](development.md#vpnerctl) before checking its version.
+
+If you previously installed the client separately, run `command -v vpnerctl`. If it shows a path other than `/opt/bin/vpnerctl`, use the full path to run the bundled client, for example `/opt/bin/vpnerctl status`.
 
 The package pulls in `xray-core`, `ipset` and `iptables`. Check that the `ip` command is available. On routers with IPv6 support, the kill switch also needs `ip6tables`, `ip6tables-save` and `ip6tables-restore`.
 
@@ -66,14 +66,16 @@ You can now [add your first site](../README.md) or [connect Xray](guide.md#xray)
 
 ## Update vpner
 
-Check available releases with `vpnerctl update`. To install the update and replace the command-line tool, run these commands in Entware.
+`vpnerctl update --apply` keeps your package variant, backs up your settings and restarts the service. It also updates the bundled CLI. Add `--cli` to update a separate CLI.
 
 ```sh
-vpnerctl update --apply --cli
+vpnerctl update --apply
 vpnerctl status
 vpnerctl route status
 ```
 
-The updater backs up your settings and restarts the service. If the release has no `vpnerctl` for your architecture, [update the tool manually](development.md#vpnerctl).
+To switch packages, choose `--variant plain`, `--variant cli`, `--variant upx` or `--variant cli-upx`. For example, run `vpnerctl update --apply --variant cli-upx --force` to install the compressed bundle at the same release version. Switching to a service-only variant removes the bundled command.
+
+If your current CLI lacks `--variant`, install the selected IPK manually as in step 2. To replace a package at the same version, run `opkg install --force-reinstall /tmp/vpnerd.ipk` followed by `/opt/etc/init.d/S95vpnerd start`.
 
 Updates keep your existing configuration. If it has no `network.kill-switch` setting, the [kill switch](guide.md#kill-switch) is off.

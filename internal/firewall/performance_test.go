@@ -83,14 +83,14 @@ func BenchmarkKernelIPSet(b *testing.B) {
 		dns := NewIpRuleManager(m, m.RuntimeOptions(), m.registry)
 		const host = "www.cdn42.example"
 		answer := []net.IP{net.ParseIP("203.0.113.1")}
-		if _, err := dns.PrepareAnswers(host, answer); err != nil {
+		if _, err := dns.PrepareAnswers(dns.Policy(host), answer); err != nil {
 			b.Fatal(err)
 		}
 		if err := dns.SyncFromAnswers(host, answer); err != nil {
 			b.Fatal(err)
 		}
 		for b.Loop() {
-			if _, err := dns.PrepareAnswers(host, answer); err != nil {
+			if _, err := dns.PrepareAnswers(dns.Policy(host), answer); err != nil {
 				b.Fatal(err)
 			}
 			if err := dns.SyncFromAnswers(host, answer); err != nil {

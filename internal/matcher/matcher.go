@@ -3,33 +3,31 @@ package matcher
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 )
 
-type RuleKind int
-
-const (
-	RuleDomain RuleKind = iota
-	RuleIP
-	RuleCIDR
-)
-
-func kindOf(pattern string) RuleKind {
-	if _, _, err := net.ParseCIDR(pattern); err == nil {
-		return RuleCIDR
+// Network returns the address range of an IP or CIDR rule. A domain
+// returns the zero prefix. Treat mapped IPv4 addresses like net.IP.Equal.
+func Network(pattern string) netip.Prefix {
+	if !strings.Contains(pattern, "/") {
+		addr, err := netip.ParseAddr(pattern)
+		if err != nil || addr.Zone() != "" {
+			return netip.Prefix{}
+		}
+		addr = addr.Unmap()
+		return netip.PrefixFrom(addr, addr.BitLen())
 	}
-	if ip := net.ParseIP(pattern); ip != nil {
-		return RuleIP
+	_, network, err := net.ParseCIDR(pattern)
+	if err != nil {
+		return netip.Prefix{}
 	}
-	return RuleDomain
-}
-
-func IsIP(pattern string) bool {
-	return kindOf(pattern) == RuleIP
-}
-
-func IsCIDR(pattern string) bool {
-	return kindOf(pattern) == RuleCIDR
+	addr, _ := netip.AddrFromSlice(network.IP)
+	bits, _ := network.Mask.Size()
+	if addr.Is4In6() {
+		return netip.PrefixFrom(addr.Unmap(), bits-96)
+	}
+	return netip.PrefixFrom(addr, bits)
 }
 
 // Normalize leaves the meaning of wildcards intact and treats DNS names as
@@ -42,36 +40,29 @@ func Validate(pattern string) error {
 	if strings.TrimSpace(pattern) == "" {
 		return fmt.Errorf("pattern cannot be empty")
 	}
-	switch kindOf(pattern) {
-	case RuleIP:
-		return nil
-	case RuleCIDR:
-		return nil
-	}
-	if strings.Contains(pattern, "/") {
+	if strings.Contains(pattern, "/") && !Network(pattern).IsValid() {
 		return fmt.Errorf("invalid domain pattern: contains '/'")
 	}
 	if strings.ContainsAny(pattern, "?[] \t\r\n\"\\|") {
 		return fmt.Errorf("invalid characters: only '*' allowed")
 	}
-	if strings.Count(pattern, "*") > 2 {
+	stars := strings.Count(pattern, "*")
+	if stars > 2 {
 		return fmt.Errorf("maximum two '*' allowed")
 	}
-	if strings.Count(pattern, "*") == 2 && !(strings.HasPrefix(pattern, "*") && strings.HasSuffix(pattern, "*")) {
+	if stars == 2 && !(strings.HasPrefix(pattern, "*") && strings.HasSuffix(pattern, "*")) {
 		return fmt.Errorf("two '*' must be only at start and end")
 	}
-	if strings.Count(pattern, "*") == 1 && !(strings.HasPrefix(pattern, "*") || strings.HasSuffix(pattern, "*")) {
+	if stars == 1 && !(strings.HasPrefix(pattern, "*") || strings.HasSuffix(pattern, "*")) {
 		return fmt.Errorf("single '*' can be only at start or end")
 	}
 	return nil
 }
 
 func Overlap(a, b string) bool {
-	kindA := kindOf(a)
-	kindB := kindOf(b)
-
-	if kindA != RuleDomain || kindB != RuleDomain {
-		return networkOverlap(a, kindA, b, kindB)
+	x, y := Network(a), Network(b)
+	if x.IsValid() || y.IsValid() {
+		return x.Overlaps(y)
 	}
 
 	hasWildcard1 := strings.Contains(a, "*")
@@ -92,56 +83,14 @@ func Overlap(a, b string) bool {
 }
 
 func Match(pattern, domain string) bool {
-	if !strings.Contains(pattern, "*") {
-		return domain == pattern
-	}
-	if strings.HasPrefix(pattern, "*") && strings.HasSuffix(pattern, "*") {
-		return strings.Contains(domain, strings.Trim(pattern, "*"))
-	}
-	if strings.HasPrefix(pattern, "*") {
-		suffix := strings.TrimPrefix(pattern, "*")
-		if strings.HasSuffix(domain, suffix) {
-			return true
+	if suffix, ok := strings.CutPrefix(pattern, "*"); ok {
+		if core, anyEnd := strings.CutSuffix(suffix, "*"); anyEnd {
+			return strings.Contains(domain, core)
 		}
-		return strings.HasPrefix(suffix, ".") && domain == suffix[1:]
+		return strings.HasSuffix(domain, suffix) || (strings.HasPrefix(suffix, ".") && domain == suffix[1:])
 	}
-	if strings.HasSuffix(pattern, "*") {
-		return strings.HasPrefix(domain, strings.TrimSuffix(pattern, "*"))
+	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+		return strings.HasPrefix(domain, prefix)
 	}
-	return false
-}
-
-func networkOverlap(a string, kindA RuleKind, b string, kindB RuleKind) bool {
-	switch kindA {
-	case RuleIP:
-		ipA := net.ParseIP(a)
-		if ipA == nil {
-			return false
-		}
-		switch kindB {
-		case RuleIP:
-			ipB := net.ParseIP(b)
-			return ipB != nil && ipA.Equal(ipB)
-		case RuleCIDR:
-			_, netB, err := net.ParseCIDR(b)
-			return err == nil && netB.Contains(ipA)
-		}
-	case RuleCIDR:
-		_, netA, err := net.ParseCIDR(a)
-		if err != nil {
-			return false
-		}
-		switch kindB {
-		case RuleIP:
-			ipB := net.ParseIP(b)
-			return ipB != nil && netA.Contains(ipB)
-		case RuleCIDR:
-			_, netB, err := net.ParseCIDR(b)
-			if err != nil {
-				return false
-			}
-			return netA.Contains(netB.IP) || netB.Contains(netA.IP)
-		}
-	}
-	return false
+	return domain == pattern
 }

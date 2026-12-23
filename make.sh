@@ -10,7 +10,8 @@ ARCH_LIST=${ARCH_LIST:-arm64}
 INSTALL_PREFIX=${INSTALL_PREFIX:-/opt}
 OPKG_DEPENDS=${OPKG_DEPENDS:-"xray-core, ipset, iptables"}
 INIT_NAME=${INIT_NAME:-S95vpnerd}
-UPX_ARGS=${UPX_ARGS:---best}
+UPX_ARGS=${UPX_ARGS:--3}
+IPK_VARIANTS=${IPK_VARIANTS:-}
 DEFAULT_OPKG_ARCH=${DEFAULT_OPKG_ARCH:-}
 UNIVERSAL_IPK=${UNIVERSAL_IPK:-}
 UNIVERSAL_ARCH=${UNIVERSAL_ARCH:-all}
@@ -18,12 +19,33 @@ TAR_BIN=${TAR_BIN:-tar}
 TAR_FORMAT=${TAR_FORMAT:-ustar}
 DEFAULT_BIN_OUT=""
 HOOK_SCRIPT_NAME=${HOOK_SCRIPT_NAME:-50-vpner}
-DEFAULT_HOOK_OUT=""
-
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
 
 log() { printf '==> %s\n' "$*"; }
+
+if [[ -z $IPK_VARIANTS ]]; then
+  IPK_VARIANTS="plain cli"
+  if command -v upx >/dev/null 2>&1; then
+    IPK_VARIANTS+=" upx cli-upx"
+  else
+    log "UPX is unavailable. Building uncompressed packages only."
+  fi
+fi
+read -r -a variants <<< "$IPK_VARIANTS"
+read -r -a upx_flags <<< "$UPX_ARGS"
+for variant in "${variants[@]}"; do
+  case $variant in
+    plain|cli) ;;
+    upx|cli-upx)
+      command -v upx >/dev/null 2>&1 || { echo "UPX is required for $variant" >&2; exit 1; } ;;
+    *) echo "Unknown IPK variant: $variant" >&2; exit 1 ;;
+  esac
+done
+
+export COPYFILE_DISABLE=1
+# Router MIPS CPUs and UPX loaders cannot assume hardware floating point.
+export GOMIPS=${GOMIPS:-softfloat}
+rm -rf "$BUILD_DIR"
+mkdir -p "$BUILD_DIR"
 
 render_postinst() {
   cat <<'POSTINST'
@@ -40,53 +62,34 @@ if [ ! -f "$CONF" ] && [ -f "$EXAMPLE" ]; then
   chmod 600 "$CONF"
 fi
 
-if [ -d "$VP_ROOT/bins" ]; then
-  detect_goarch() {
-    arch=$(uname -m 2>/dev/null || echo "")
-    case "$arch" in
-      aarch64|arm64) echo "arm64" ;;
-      armv7*|armv6*|armv5*) echo "arm" ;;
-      mips64el|mips64le) echo "mips64le" ;;
-      mips64) echo "mips64" ;;
-      mipsel) echo "mipsle" ;;
-      mips) echo "mips" ;;
-      x86_64|amd64) echo "amd64" ;;
-      i386|i486|i586|i686) echo "386" ;;
-      *) echo "" ;;
-    esac
-  }
-
-  goarch=$(detect_goarch)
-  if [ -z "$goarch" ] && command -v opkg >/dev/null 2>&1; then
-    opkg_arch=$(opkg print-architecture | awk '($3>max){max=$3; arch=$2} END{print arch}')
-    case "$opkg_arch" in
-      *aarch64*|*arm64*) goarch="arm64" ;;
-      *armv7*|*armv6*|*arm*) goarch="arm" ;;
-      *mipsel*|*mipsle*) goarch="mipsle" ;;
-      *mips64le*|*mips64el*) goarch="mips64le" ;;
-      *mips64*) goarch="mips64" ;;
-      *mips*) goarch="mips" ;;
-      *x86_64*|*amd64*) goarch="amd64" ;;
-      *i386*|*i486*|*i586*|*i686*) goarch="386" ;;
-    esac
-  fi
-
-  if [ -z "$goarch" ]; then
-    echo "Unable to detect architecture for vpnerd binaries" >&2
-    exit 1
-  fi
-
-  BIN="$VP_ROOT/bins/vpnerd-$goarch"
-  HOOK="$VP_ROOT/bins/vpnerhookcli-$goarch"
-  if [ ! -f "$BIN" ] || [ ! -f "$HOOK" ]; then
-    echo "No vpnerd binaries for $goarch in $VP_ROOT/bins" >&2
-    exit 1
-  fi
-
-  cp "$BIN" "$VP_ROOT/vpnerd"
-  cp "$HOOK" "$VP_ROOT/vpnerhookcli"
-  chmod 755 "$VP_ROOT/vpnerd" "$VP_ROOT/vpnerhookcli"
+POSTINST
+  if [[ ${1:-} == universal ]]; then
+    cat <<'POSTINST'
+# Prefer Entware's ABI. Some little-endian routers report just "mips".
+arch=""
+if command -v opkg >/dev/null 2>&1; then
+  arch=$(opkg print-architecture | awk '($2!="all" && $2!="noarch" && $3>max){max=$3; arch=$2} END{print arch}')
 fi
+[ -n "$arch" ] || arch=$(uname -m)
+case "$arch" in
+  *aarch64*|*arm64*) goarch=arm64 ;;
+  *arm*) goarch=arm ;;
+  *mips64le*|*mips64el*) goarch=mips64le ;;
+  *mips64*) goarch=mips64 ;;
+  *mipsel*|*mipsle*) goarch=mipsle ;;
+  *mips*) goarch=mips ;;
+  *x86_64*|*amd64*) goarch=amd64 ;;
+  *i386*|*i486*|*i586*|*i686*) goarch=386 ;;
+  *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+if [ ! -x "$VP_ROOT/bins/vpnerd-$goarch" ]; then
+  echo "No vpnerd binary for $goarch in $VP_ROOT/bins" >&2
+  exit 1
+fi
+ln -sf "bins/vpnerd-$goarch" "$VP_ROOT/vpnerd"
+POSTINST
+  fi
+  cat <<'POSTINST'
 if [ -x "$INIT" ]; then
   echo "Use $INIT {start|stop|restart|status} to control vpnerd"
 fi
@@ -113,47 +116,18 @@ exit 0
 POSTRM
 }
 
-render_ndm_hook() {
-  cat <<'HOOK'
-#!/bin/sh
-case "${table}" in
-  nat|mangle|filter)
-    case "${type}" in
-      iptables)
-        __INSTALL_PREFIX__/etc/vpner/vpnerhookcli --unix /tmp/vpner.sock --family ipv4 --table "${table}" >/dev/null 2>&1 &
-        ;;
-      ip6tables)
-        __INSTALL_PREFIX__/etc/vpner/vpnerhookcli --unix /tmp/vpner.sock --family ipv6 --table "${table}" >/dev/null 2>&1 &
-        ;;
-    esac
-    ;;
-esac
-exit 0
-HOOK
-}
-
-render_iface_hook() {
-  cat <<'HOOK'
-#!/bin/sh
-[ -n "${id}" ] || exit 0
-[ "${connected}" = "yes" ] || exit 0
-__INSTALL_PREFIX__/etc/vpner/vpnerhookcli --unix /tmp/vpner.sock --iface "${id}" --sysname "${system_name}" --event up >/dev/null 2>&1 &
-exit 0
-HOOK
-}
-
 render_init_script() {
   cat <<'INIT'
 #!/bin/sh
 
-CMD=/opt/etc/vpner/vpnerd
-CFG=/opt/etc/vpner/vpner.yaml
-PIDFILE=/opt/var/run/vpnerd.pid
-CRASHLOG=/opt/var/log/vpnerd.crash.log
+CMD=__INSTALL_PREFIX__/etc/vpner/vpnerd
+CFG=__INSTALL_PREFIX__/etc/vpner/vpner.yaml
+PIDFILE=__INSTALL_PREFIX__/var/run/vpnerd.pid
+CRASHLOG=__INSTALL_PREFIX__/var/log/vpnerd.crash.log
 # vpnerd logs to syslog (the Keenetic system journal, tag [VPNER]).
 # CRASHLOG only receives panics and errors emitted before logging comes up.
 ARGS="--config $CFG"
-PATH=/opt/sbin:/opt/bin:/opt/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=__INSTALL_PREFIX__/sbin:__INSTALL_PREFIX__/bin:__INSTALL_PREFIX__/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 is_running() {
   [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
@@ -164,7 +138,7 @@ start() {
     echo "vpnerd already running"
     return 0
   fi
-  mkdir -p /opt/var/run /opt/var/log
+  mkdir -p __INSTALL_PREFIX__/var/run __INSTALL_PREFIX__/var/log
   "$CMD" $ARGS >>"$CRASHLOG" 2>&1 &
   echo $! > "$PIDFILE"
   echo "vpnerd started"
@@ -230,123 +204,43 @@ apply_placeholders() {
   mv "$tmp" "$file"
 }
 
-cleanup_dir() {
-  local dir=$1
-  if [[ -d $dir ]]; then
-    chmod -R u+w "$dir" 2>/dev/null || true
-    rm -rf "$dir"
-  fi
-}
-
-build_arch() {
-  local spec=$1
-  local goarch=${spec%%:*}
-  local pkgarch=${spec##*:}
-  if [[ $spec != *:* ]]; then
-    if [[ -n $DEFAULT_OPKG_ARCH ]]; then
-      pkgarch=$DEFAULT_OPKG_ARCH
-    else
-      pkgarch=$goarch
-    fi
-  fi
-
-  local work="$BUILD_DIR/$pkgarch"
-  local bin_dir="$work/bin"
-  local data_dir="$work/opkg/data"
-  local control_dir="$work/opkg/CONTROL"
-  local pkg_file="$BUILD_DIR/${PKG_NAME}_${PKG_VERSION}_${pkgarch}.ipk"
-  local bin_path="$bin_dir/$PKG_NAME"
-  local hook_bin="$bin_dir/vpnerhookcli"
+# Keep the original asset name for older updaters. All variants upgrade
+# the same opkg package and share the same config and service paths.
+package_tree() {
+  local pkgarch=$1 variant=$2 goarch=$3 suffix="" universal=""
+  [[ $variant == plain ]] || suffix="-$variant"
+  local work="$BUILD_DIR/$pkgarch$suffix" bins="$BUILD_DIR/bin/$variant"
+  local data_dir="$work/opkg/data" control_dir="$work/opkg/CONTROL"
+  local pkg_file="$BUILD_DIR/${PKG_NAME}${suffix}_${PKG_VERSION}_${pkgarch}.ipk"
   local conf_dir="$data_dir$INSTALL_PREFIX/etc/vpner"
   local init_dir="$data_dir$INSTALL_PREFIX/etc/init.d"
-  local ndm_dir="$data_dir$INSTALL_PREFIX/etc/ndm/netfilter.d"
-  local ifstate_dir="$data_dir$INSTALL_PREFIX/etc/ndm/ifstatechanged.d"
-  local ifip_dir="$data_dir$INSTALL_PREFIX/etc/ndm/ifipchanged.d"
-  local ifip6_dir="$data_dir$INSTALL_PREFIX/etc/ndm/ifip6changed.d"
-
-  cleanup_dir "$work"
-  mkdir -p "$bin_dir" "$data_dir" "$control_dir" "$conf_dir" "$init_dir" "$ndm_dir" "$ifstate_dir" "$ifip_dir" "$ifip6_dir" "$work/opkg"
-
-  local gomodcache gocache gopath
-  gomodcache=$(mktemp -d)
-  gocache=$(mktemp -d)
-  gopath=$(mktemp -d)
-
-  log "Building $PKG_NAME for ${GOOS}/${goarch} -> $pkgarch"
-  GOOS=$GOOS GOARCH=$goarch GOMODCACHE=$gomodcache GOCACHE=$gocache GOPATH=$gopath \
-    go build -ldflags="-s -w -X github.com/ApostolDmitry/vpner/internal/buildinfo.Version=$PKG_VERSION" -o "$bin_path" ./cmd/vpnerd
-
-  if command -v upx >/dev/null 2>&1; then
-    log "Compressing binary with upx ($UPX_ARGS)"
-    upx $UPX_ARGS "$bin_path" >/dev/null
+  mkdir -p "$control_dir" "$conf_dir" "$init_dir" "$data_dir$INSTALL_PREFIX/var/run"
+  if [[ -z $goarch ]]; then
+    universal=universal
+    mkdir -p "$conf_dir/bins"
+    cp "$bins"/vpnerd-* "$conf_dir/bins/"
   else
-    log "upx not found; skipping compression"
+    install -m755 "$bins/vpnerd-$goarch" "$conf_dir/vpnerd"
   fi
-
-  if [[ -z $DEFAULT_BIN_OUT ]]; then
-    cp "$bin_path" "$ROOT_DIR/$PKG_NAME"
-    chmod +x "$ROOT_DIR/$PKG_NAME"
-    DEFAULT_BIN_OUT=1
+  printf '%s\n' "$variant" > "$conf_dir/ipk-variant"
+  ln -s vpnerd "$conf_dir/vpnerhookcli"
+  if [[ $variant == cli* ]]; then
+    mkdir -p "$data_dir$INSTALL_PREFIX/bin"
+    ln -s ../etc/vpner/vpnerd "$data_dir$INSTALL_PREFIX/bin/vpnerctl"
   fi
-  cp "$bin_path" "$ROOT_DIR/${PKG_NAME}-${goarch}"
-  chmod +x "$ROOT_DIR/${PKG_NAME}-${goarch}"
-
-  GOOS=$GOOS GOARCH=$goarch GOMODCACHE=$gomodcache GOCACHE=$gocache GOPATH=$gopath \
-    go build -ldflags="-s -w -X github.com/ApostolDmitry/vpner/internal/buildinfo.Version=$PKG_VERSION" -o "$hook_bin" ./cmd/vpnerhookcli
-  if command -v upx >/dev/null 2>&1; then
-    log "Compressing hook binary with upx ($UPX_ARGS)"
-    upx $UPX_ARGS "$hook_bin" >/dev/null || true
-  fi
-
-  if [[ -z $DEFAULT_HOOK_OUT ]]; then
-    cp "$hook_bin" "$ROOT_DIR/vpnerhookcli"
-    chmod +x "$ROOT_DIR/vpnerhookcli"
-    DEFAULT_HOOK_OUT=1
-  fi
-  cp "$hook_bin" "$ROOT_DIR/vpnerhookcli-${goarch}"
-  chmod +x "$ROOT_DIR/vpnerhookcli-${goarch}"
-
-  install -m755 "$bin_path" "$conf_dir/vpnerd"
-  install -m755 "$hook_bin" "$conf_dir/vpnerhookcli"
   install -m644 "$ROOT_DIR/vpner.yaml" "$conf_dir/vpner.yaml.example"
-  mkdir -p "$data_dir$INSTALL_PREFIX/var/run"
+  DESTDIR="$data_dir" PREFIX="$INSTALL_PREFIX" HOOK_NAME="$HOOK_SCRIPT_NAME" DEBUG=0 \
+    sh "$ROOT_DIR/scripts/install-hooks.sh"
 
-  local init_tmp="$init_dir/$INIT_NAME"
-  render_init_script > "$init_tmp"
-  apply_placeholders "$init_tmp"
-  chmod 755 "$init_tmp"
-
-  local hook_tmp="$ndm_dir/$HOOK_SCRIPT_NAME"
-  render_ndm_hook > "$hook_tmp"
-  apply_placeholders "$hook_tmp"
-  chmod 755 "$hook_tmp"
-
-  local ifstate_tmp="$ifstate_dir/$HOOK_SCRIPT_NAME"
-  render_iface_hook > "$ifstate_tmp"
-  apply_placeholders "$ifstate_tmp"
-  chmod 755 "$ifstate_tmp"
-
-  local ifip_tmp="$ifip_dir/$HOOK_SCRIPT_NAME"
-  render_iface_hook > "$ifip_tmp"
-  apply_placeholders "$ifip_tmp"
-  chmod 755 "$ifip_tmp"
-
-  local ifip6_tmp="$ifip6_dir/$HOOK_SCRIPT_NAME"
-  render_iface_hook > "$ifip6_tmp"
-  apply_placeholders "$ifip6_tmp"
-  chmod 755 "$ifip6_tmp"
-
-  render_postinst > "$control_dir/postinst"
-  apply_placeholders "$control_dir/postinst"
-  chmod 755 "$control_dir/postinst"
-
+  render_init_script > "$init_dir/$INIT_NAME"
+  local script
+  render_postinst "$universal" > "$control_dir/postinst"
   render_prerm > "$control_dir/prerm"
-  apply_placeholders "$control_dir/prerm"
-  chmod 755 "$control_dir/prerm"
-
   render_postrm > "$control_dir/postrm"
-  apply_placeholders "$control_dir/postrm"
-  chmod 755 "$control_dir/postrm"
+  for script in "$init_dir/$INIT_NAME" "$control_dir"/{postinst,prerm,postrm}; do
+    apply_placeholders "$script"
+    chmod 755 "$script"
+  done
 
   cat <<CONTROL > "$control_dir/control"
 Package: $PKG_NAME
@@ -356,7 +250,7 @@ Maintainer: vpner
 Section: net
 Priority: optional
 Depends: $OPKG_DEPENDS
-Description: VPN orchestrator daemon with DNS + Xray controls
+Description: VPN orchestrator daemon with DNS + Xray controls ($variant)
 CONTROL
 
   log "Creating opkg archive $pkg_file"
@@ -367,108 +261,58 @@ CONTROL
     "$TAR_BIN" --format="$TAR_FORMAT" -czf "$pkg_file" control.tar.gz data.tar.gz debian-binary && \
     rm -f control.tar.gz data.tar.gz debian-binary )
 
-  cleanup_dir "$gomodcache"
-  cleanup_dir "$gocache"
-  cleanup_dir "$gopath"
   log "Package ready: $pkg_file"
 }
 
-build_universal() {
-  local pkgarch=$UNIVERSAL_ARCH
-  local work="$BUILD_DIR/universal"
-  local data_dir="$work/opkg/data"
-  local control_dir="$work/opkg/CONTROL"
-  local pkg_file="$BUILD_DIR/${PKG_NAME}_${PKG_VERSION}_${pkgarch}.ipk"
-  local conf_dir="$data_dir$INSTALL_PREFIX/etc/vpner"
-  local bin_dir="$conf_dir/bins"
-  local init_dir="$data_dir$INSTALL_PREFIX/etc/init.d"
-  local ndm_dir="$data_dir$INSTALL_PREFIX/etc/ndm/netfilter.d"
-  local ifstate_dir="$data_dir$INSTALL_PREFIX/etc/ndm/ifstatechanged.d"
-  local ifip_dir="$data_dir$INSTALL_PREFIX/etc/ndm/ifipchanged.d"
-  local ifip6_dir="$data_dir$INSTALL_PREFIX/etc/ndm/ifip6changed.d"
-
-  cleanup_dir "$work"
-  mkdir -p "$bin_dir" "$data_dir" "$control_dir" "$conf_dir" "$init_dir" "$ndm_dir" "$ifstate_dir" "$ifip_dir" "$ifip6_dir" "$work/opkg"
-
-  for spec in $ARCH_LIST; do
-    local goarch=${spec%%:*}
-    local bin_src="$ROOT_DIR/$PKG_NAME-$goarch"
-    local hook_src="$ROOT_DIR/vpnerhookcli-$goarch"
-    if [[ ! -f $bin_src || ! -f $hook_src ]]; then
-      log "Missing binaries for $goarch; build them first"
-      exit 1
-    fi
-    install -m755 "$bin_src" "$bin_dir/vpnerd-$goarch"
-    install -m755 "$hook_src" "$bin_dir/vpnerhookcli-$goarch"
-  done
-
-  install -m644 "$ROOT_DIR/vpner.yaml" "$conf_dir/vpner.yaml.example"
-  mkdir -p "$data_dir$INSTALL_PREFIX/var/run"
-
-  local init_tmp="$init_dir/$INIT_NAME"
-  render_init_script > "$init_tmp"
-  apply_placeholders "$init_tmp"
-  chmod 755 "$init_tmp"
-
-  local hook_tmp="$ndm_dir/$HOOK_SCRIPT_NAME"
-  render_ndm_hook > "$hook_tmp"
-  apply_placeholders "$hook_tmp"
-  chmod 755 "$hook_tmp"
-
-  local ifstate_tmp="$ifstate_dir/$HOOK_SCRIPT_NAME"
-  render_iface_hook > "$ifstate_tmp"
-  apply_placeholders "$ifstate_tmp"
-  chmod 755 "$ifstate_tmp"
-
-  local ifip_tmp="$ifip_dir/$HOOK_SCRIPT_NAME"
-  render_iface_hook > "$ifip_tmp"
-  apply_placeholders "$ifip_tmp"
-  chmod 755 "$ifip_tmp"
-
-  local ifip6_tmp="$ifip6_dir/$HOOK_SCRIPT_NAME"
-  render_iface_hook > "$ifip6_tmp"
-  apply_placeholders "$ifip6_tmp"
-  chmod 755 "$ifip6_tmp"
-
-  render_postinst > "$control_dir/postinst"
-  apply_placeholders "$control_dir/postinst"
-  chmod 755 "$control_dir/postinst"
-
-  render_prerm > "$control_dir/prerm"
-  apply_placeholders "$control_dir/prerm"
-  chmod 755 "$control_dir/prerm"
-
-  render_postrm > "$control_dir/postrm"
-  apply_placeholders "$control_dir/postrm"
-  chmod 755 "$control_dir/postrm"
-
-  cat <<CONTROL > "$control_dir/control"
-Package: $PKG_NAME
-Version: $PKG_VERSION
-Architecture: $pkgarch
-Maintainer: vpner
-Section: net
-Priority: optional
-Depends: $OPKG_DEPENDS
-Description: VPN orchestrator daemon with DNS + Xray controls
-CONTROL
-
-  log "Creating opkg archive $pkg_file"
-  ( cd "$work/opkg" && \
-    "$TAR_BIN" --format="$TAR_FORMAT" -czf control.tar.gz -C "$control_dir" . && \
-    "$TAR_BIN" --format="$TAR_FORMAT" -czf data.tar.gz -C "$data_dir" . && \
-    printf '2.0\n' > debian-binary && \
-    "$TAR_BIN" --format="$TAR_FORMAT" -czf "$pkg_file" control.tar.gz data.tar.gz debian-binary && \
-    rm -f control.tar.gz data.tar.gz debian-binary )
-
-  log "Universal package ready: $pkg_file"
+# Compile at most twice per CPU. UPX always writes a separate copy.
+build_binary() {
+  local goarch=$1 variant=$2 base=plain tags=grpcnotrace
+  if [[ $variant == cli* ]]; then
+    base=cli
+    tags+=,withcli
+  fi
+  local src="$BUILD_DIR/bin/$base/vpnerd-$goarch"
+  local bin="$BUILD_DIR/bin/$variant/vpnerd-$goarch"
+  if [[ ! -f $src ]]; then
+    log "Building $PKG_NAME for $GOOS/$goarch ($base)"
+    mkdir -p "$BUILD_DIR/bin/$base"
+    (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$goarch" \
+      go build -trimpath -tags "$tags" \
+        -ldflags="-s -w -X github.com/ApostolDmitry/vpner/internal/buildinfo.Version=$PKG_VERSION" \
+        -o "$src" ./cmd/vpnerd)
+  fi
+  if [[ ! -f $bin ]]; then
+    log "Compressing $goarch ($variant)"
+    mkdir -p "$BUILD_DIR/bin/$variant"
+    upx "${upx_flags[@]}" -o "$bin" "$src" >/dev/null
+    upx -t "$bin" >/dev/null
+  fi
 }
 
 for spec in $ARCH_LIST; do
-  build_arch "$spec"
+  goarch=${spec%%:*}
+  pkgarch=${spec##*:}
+  if [[ $spec != *:* ]]; then
+    pkgarch=${DEFAULT_OPKG_ARCH:-$goarch}
+  fi
+  for variant in "${variants[@]}"; do
+    build_binary "$goarch" "$variant"
+    package_tree "$pkgarch" "$variant" "$goarch"
+  done
+
+  # Preserve the standalone daemon and hook outputs for existing build users.
+  bin="$BUILD_DIR/bin/${variants[0]}/vpnerd-$goarch"
+  cp "$bin" "$ROOT_DIR/$PKG_NAME-$goarch"
+  ln -sf "$PKG_NAME-$goarch" "$ROOT_DIR/vpnerhookcli-$goarch"
+  if [[ -z $DEFAULT_BIN_OUT ]]; then
+    cp "$bin" "$ROOT_DIR/$PKG_NAME"
+    ln -sf "$PKG_NAME" "$ROOT_DIR/vpnerhookcli"
+    DEFAULT_BIN_OUT=1
+  fi
 done
 
 if [[ -n $UNIVERSAL_IPK ]]; then
-  build_universal
+  for variant in "${variants[@]}"; do
+    package_tree "$UNIVERSAL_ARCH" "$variant" ""
+  done
 fi
-patch placeholder

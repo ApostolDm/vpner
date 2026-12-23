@@ -32,7 +32,7 @@ func (r *Upstream) forwardQuery(parent context.Context, question *dns.Msg) (*dns
 	ctx, cancel := context.WithTimeout(parent, secs(r.config.HTTPTimeout))
 	defer cancel()
 
-	if r.config.FailoverOnly {
+	if r.config.FailoverOnly || len(r.servers) == 1 {
 		return r.forwardInOrder(ctx, question, query)
 	}
 
@@ -88,9 +88,8 @@ func (r *Upstream) forwardQuery(parent context.Context, question *dns.Msg) (*dns
 	return nil, fmt.Errorf("all DoH servers failed: %s", strings.Join(errs, "; "))
 }
 
-// Keep a preferred resolver private to the first attempt. Only retry
-// transport failures, malformed responses or SERVFAIL. In particular a
-// negative answer or a policy refusal must not be retried elsewhere.
+// Only try the next resolver on transport errors, malformed replies or
+// SERVFAIL in failover mode. A negative answer or refusal is final.
 func (r *Upstream) forwardInOrder(ctx context.Context, question *dns.Msg, query []byte) (*dns.Msg, error) {
 	deadline, _ := ctx.Deadline()
 	var errs []error
@@ -99,11 +98,12 @@ func (r *Upstream) forwardInOrder(ctx context.Context, question *dns.Msg, query 
 			return nil, err
 		}
 		remaining := len(r.servers) - index
-		budget := time.Until(deadline) / time.Duration(remaining)
+		attempt := ctx
+		cancel := func() {}
 		if remaining > 1 {
-			budget = min(budget, 1500*time.Millisecond)
+			budget := time.Until(deadline) / time.Duration(remaining)
+			attempt, cancel = context.WithTimeout(ctx, min(budget, 1500*time.Millisecond))
 		}
-		attempt, cancel := context.WithTimeout(ctx, budget)
 		resp, err := r.queryServer(attempt, s, question, query)
 		cancel()
 		if err == nil {

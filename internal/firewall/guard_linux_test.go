@@ -111,11 +111,11 @@ func TestGuardNetns(t *testing.T) {
 	dns := NewIpRuleManager(rules, RuleRuntimeOptions{KillSwitch: true, Exclude: []string{"cp.demo.test"}, IPSetEntryTimeout: 3600}, reg)
 	previous := NewIpRuleManager(rules, RuleRuntimeOptions{IPSetEntryTimeout: 3600}, reg)
 	prepared := func(_ bool, err error) { t.Helper(); must(err) }
-	prepared(previous.PrepareAnswers("cp.demo.test", []net.IP{net.ParseIP(direct)}))
+	prepared(previous.PrepareAnswers(previous.Policy("cp.demo.test"), []net.IP{net.ParseIP(direct)}))
 	expect(direct, "blocked")
 	must(dns.PruneExcluded(rules.Groups()))
-	prepared(dns.PrepareAnswers("CP.Demo.TEST.", []net.IP{net.ParseIP(direct)}))
-	prepared(dns.PrepareAnswers("www.demo.test", []net.IP{net.ParseIP(protected)}))
+	prepared(dns.PrepareAnswers(dns.Policy("CP.Demo.TEST."), []net.IP{net.ParseIP(direct)}))
+	prepared(dns.PrepareAnswers(dns.Policy("www.demo.test"), []net.IP{net.ParseIP(protected)}))
 	expect(protected, "blocked")
 	expect(direct, "wan")
 	expect(public, "wan")
@@ -140,7 +140,7 @@ func TestGuardNetns(t *testing.T) {
 	expect(public, "blocked") // UDP in REDIRECT mode
 	must(m.RemoveXrayChain("xray1"))
 	expect(public, "blocked")
-	prepared(dns.PrepareAnswers("other.demo.test", []net.IP{net.ParseIP(direct)}))
+	prepared(dns.PrepareAnswers(dns.Policy("other.demo.test"), []net.IP{net.ParseIP(direct)}))
 	expect(direct, "blocked") // a shared IP is no longer safe to bypass
 	command("iptables -F VPN_GUARD")
 	must(m.RefreshGuard())
@@ -240,7 +240,7 @@ func TestIPSetNetns(t *testing.T) {
 	answer := func(ip string, pending bool) []net.IP {
 		t.Helper()
 		ips := []net.IP{net.ParseIP(ip), net.ParseIP("192.0.2.1")}
-		got, err := m.PrepareAnswers(host, ips)
+		got, err := m.PrepareAnswers(m.Policy(host), ips)
 		must(err)
 		if got != pending {
 			t.Fatalf("answer %v: pending=%v, want %v", ips, got, pending)

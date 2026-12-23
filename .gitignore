@@ -1,5 +1,7 @@
 /vpnerd
 /vpnerctl
 /vpnerhookcli
+/vpnerd-*
+/vpnerhookcli-*
 /build/
 /*.ipk

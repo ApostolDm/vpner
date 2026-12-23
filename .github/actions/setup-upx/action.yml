@@ -1,0 +1,16 @@
+name: Install UPX
+description: Verify and install the Linux x86-64 build of UPX on GitHub runners
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        version=5.3.1
+        dir="upx-$version-amd64_linux"
+        file="$dir.tar.xz"
+        curl -fsSL --retry 3 -o "$file" "https://github.com/upx/upx/releases/download/v$version/$file"
+        echo "a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad  $file" | sha256sum -c -
+        tar -xJf "$file" "$dir/upx"
+        "$dir/upx" --version
+        echo "$RUNNER_TEMP/$dir" >> "$GITHUB_PATH"

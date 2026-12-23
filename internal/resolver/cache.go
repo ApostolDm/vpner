@@ -29,11 +29,7 @@ func (r *Upstream) cleanupCache() {
 	now := time.Now()
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
-	for host, entry := range r.cache {
-		if now.After(entry.StaleAt) {
-			delete(r.cache, host)
-		}
-	}
+	r.evictExpiredLocked(now)
 }
 
 func (r *Upstream) cachedFresh(host string) ([]net.IP, bool) {
@@ -63,11 +59,14 @@ func (r *Upstream) storeCache(host string, ips []net.IP, ttl time.Duration) {
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
 
-	if len(r.cache) >= r.config.MaxCacheEntries {
+	if _, updating := r.cache[host]; !updating && len(r.cache) >= r.config.MaxCacheEntries {
 		r.evictExpiredLocked(now)
-	}
-	if len(r.cache) >= r.config.MaxCacheEntries {
-		r.evictOneLocked()
+		if len(r.cache) >= r.config.MaxCacheEntries {
+			for victim := range r.cache {
+				delete(r.cache, victim)
+				break
+			}
+		}
 	}
 	r.cache[host] = cachedEntry{
 		IPs:       cloneIPs(ips),
@@ -81,12 +80,5 @@ func (r *Upstream) evictExpiredLocked(now time.Time) {
 		if now.After(entry.StaleAt) {
 			delete(r.cache, host)
 		}
-	}
-}
-
-func (r *Upstream) evictOneLocked() {
-	for host := range r.cache {
-		delete(r.cache, host)
-		return
 	}
 }

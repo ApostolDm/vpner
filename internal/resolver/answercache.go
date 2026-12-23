@@ -11,18 +11,22 @@ import (
 
 const (
 	answerCacheDefaultMax = 1024
-	answerCacheTTLCap     = 3600
-	answerCacheNegTTLCap  = 300
+	// Bound retained packet buffers even when most replies are large.
+	answerCacheWireLimit = 2 << 20
+	answerCacheTTLCap    = 3600
+	answerCacheNegTTLCap = 300
 )
 
 type answerCache struct {
-	mu      sync.Mutex
-	entries map[string]*cachedAnswer
-	max     int
-	order   list.List // most recently used first
+	mu        sync.Mutex
+	entries   map[string]*cachedAnswer
+	max       int
+	wireBytes int
+	order     list.List // most recently used first
 }
 
 type cachedAnswer struct {
+	key      string
 	order    *list.Element
 	wire     []byte
 	storedAt time.Time
@@ -83,7 +87,9 @@ func (c *answerCache) get(key string, req *dns.Msg) *dns.Msg {
 		c.mu.Unlock()
 		return nil
 	}
-	decrementTTL(resp, uint32(elapsed/time.Second))
+	if elapsed >= time.Second {
+		decrementTTL(resp, uint32(elapsed/time.Second))
+	}
 	resp.Id = req.Id
 	resp.Question = req.Question
 	return resp
@@ -109,76 +115,52 @@ func (c *answerCache) store(key string, resp *dns.Msg, custom bool) {
 	if err != nil {
 		return
 	}
-	e := &cachedAnswer{wire: wire, storedAt: time.Now(), ttl: time.Duration(ttl) * time.Second}
+	e := &cachedAnswer{key: key, wire: wire, storedAt: time.Now(), ttl: time.Duration(ttl) * time.Second}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old := c.entries[key]; old != nil {
+	old := c.entries[key]
+	if old == nil && len(c.entries) >= c.max {
+		old = c.order.Back().Value.(*cachedAnswer)
+		delete(c.entries, old.key)
+	}
+	if old != nil {
+		c.wireBytes -= cap(old.wire)
 		e.order = old.order
+		e.order.Value = e
 		c.order.MoveToFront(e.order)
 	} else {
-		if len(c.entries) >= c.max {
-			c.removeLocked(c.order.Back().Value.(string))
-		}
-		e.order = c.order.PushFront(key)
+		e.order = c.order.PushFront(e)
 	}
 	c.entries[key] = e
+	c.wireBytes += cap(wire)
+	for c.wireBytes > answerCacheWireLimit {
+		c.removeLocked(c.order.Back().Value.(*cachedAnswer).key)
+	}
 }
 
 func (c *answerCache) removeLocked(key string) {
-	c.order.Remove(c.entries[key].order)
+	e := c.entries[key]
+	c.wireBytes -= cap(e.wire)
+	c.order.Remove(e.order)
 	delete(c.entries, key)
 }
 
 func cacheableTTL(m *dns.Msg) uint32 {
-	switch m.Rcode {
-	case dns.RcodeSuccess:
-		if len(m.Answer) > 0 {
-			return minAnswerTTL(m)
-		}
-		return negativeTTL(m)
-	case dns.RcodeNameError:
-		return negativeTTL(m)
-	default:
-		return 0
-	}
-}
-
-func negativeTTL(m *dns.Msg) uint32 {
-	for _, rr := range m.Ns {
-		soa, ok := rr.(*dns.SOA)
-		if !ok {
-			continue
-		}
-		ttl := soa.Hdr.Ttl
-		if soa.Minttl < ttl {
-			ttl = soa.Minttl
-		}
-		if ttl == 0 {
-			return 0
-		}
-		if ttl > answerCacheNegTTLCap {
-			ttl = answerCacheNegTTLCap
+	if m.Rcode == dns.RcodeSuccess && len(m.Answer) > 0 {
+		ttl := uint32(answerCacheTTLCap)
+		for _, rr := range m.Answer {
+			ttl = min(ttl, rr.Header().Ttl)
 		}
 		return ttl
 	}
+	if m.Rcode == dns.RcodeNameError || m.Rcode == dns.RcodeSuccess {
+		for _, rr := range m.Ns {
+			if soa, ok := rr.(*dns.SOA); ok {
+				return min(soa.Hdr.Ttl, soa.Minttl, answerCacheNegTTLCap)
+			}
+		}
+	}
 	return 0
-}
-
-func minAnswerTTL(m *dns.Msg) uint32 {
-	var min uint32
-	for _, rr := range m.Answer {
-		t := rr.Header().Ttl
-		if t == 0 {
-			return 0
-		}
-		if min == 0 || t < min {
-			min = t
-		}
-	}
-	if min > answerCacheTTLCap {
-		min = answerCacheTTLCap
-	}
-	return min
 }
 
 func decrementTTL(m *dns.Msg, by uint32) {

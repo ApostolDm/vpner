@@ -12,14 +12,16 @@ import (
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/conf"
+	"github.com/ApostolDmitry/vpner/internal/firewall"
 	"github.com/miekg/dns"
 )
 
 type strictSyncer struct{ recordingSyncer }
 
-func (*strictSyncer) FailClosed() bool     { return true }
-func (*strictSyncer) DropAAAA(string) bool { return true }
-func (*strictSyncer) PrepareAnswers(string, []net.IP) (bool, error) {
+func (*strictSyncer) Policy(domain string) firewall.DNSPolicy {
+	return firewall.DNSPolicy{Domain: domain, DropAAAA: true, TrackIPs: true, FailClosed: true}
+}
+func (*strictSyncer) PrepareAnswers(firewall.DNSPolicy, []net.IP) (bool, error) {
 	return false, errors.New("ipset unavailable")
 }
 
@@ -42,7 +44,6 @@ func TestGuardedDNS(t *testing.T) {
 }
 
 func TestDNSAddressHints(t *testing.T) {
-	s := newTestServer(new(strictSyncer))
 	m := new(dns.Msg).SetQuestion("host.example.", dns.TypeHTTPS)
 	rr := func(v string) dns.RR {
 		r, err := dns.NewRR(v)
@@ -65,7 +66,7 @@ func TestDNSAddressHints(t *testing.T) {
 	if got := extractIPs(m); len(got) != 5 {
 		t.Fatalf("unfiltered addresses: %v", got)
 	}
-	s.maybeStripAAAA("host.example", m)
+	stripAAAA(m)
 	if m.AuthenticatedData || strings.Contains(m.String(), "ipv6hint") || strings.Contains(m.String(), "2001:db8") {
 		t.Fatalf("IPv6 leaked in filtered answer: %s", m)
 	}
@@ -123,7 +124,7 @@ func TestConcurrentDNSRequestsSharePrivateLookup(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(wire)))}, nil
 	})
-	s := NewServer(conf.ServerConfig{MaxConcurrentConn: 1}, nil, up)
+	s := newServer(conf.ServerConfig{MaxConcurrentConn: 1}, nil, up, nil)
 	const clients = 24
 	var wg sync.WaitGroup
 	for j := range clients {

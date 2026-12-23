@@ -68,11 +68,10 @@ func (s *store) writeMeta(name string, m *chainMeta) error {
 }
 
 func (s *store) writeConfig(name string, data []byte) error {
-
 	return atomicWrite(s.configPath(name), data, 0600)
 }
 
-func (s *store) readConfigOutbound(name string) (jobj, error) {
+func (s *store) readOutbounds(name string) ([]jobj, error) {
 	data, err := os.ReadFile(s.configPath(name))
 	if err != nil {
 		return nil, err
@@ -83,25 +82,10 @@ func (s *store) readConfigOutbound(name string) (jobj, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
-	if len(cfg.Outbounds) == 0 {
-		return nil, nil
+	for _, ob := range cfg.Outbounds {
+		flattenSettings(ob)
 	}
-	return cfg.Outbounds[0], nil
-}
-
-func (s *store) readConfigParts(name string) (inbounds, outbounds []jobj, err error) {
-	data, err := os.ReadFile(s.configPath(name))
-	if err != nil {
-		return nil, nil, err
-	}
-	var cfg struct {
-		Inbounds  []jobj `json:"inbounds"`
-		Outbounds []jobj `json:"outbounds"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, nil, err
-	}
-	return cfg.Inbounds, cfg.Outbounds, nil
+	return cfg.Outbounds, nil
 }
 
 func (s *store) remove(name string) error {

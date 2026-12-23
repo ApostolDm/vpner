@@ -35,6 +35,7 @@ func updateCmd() *cobra.Command {
 		force      bool
 		noBackup   bool
 		repo       string
+		variant    string
 	)
 
 	cmd := &cobra.Command{
@@ -42,6 +43,10 @@ func updateCmd() *cobra.Command {
 		Short:             "Check for and install vpner updates from GitHub releases",
 		PersistentPreRunE: noDial,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			pkgName, bundled, err := updatePackage(updateStateDir, variant)
+			if err != nil {
+				return err
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
 
@@ -76,29 +81,53 @@ func updateCmd() *cobra.Command {
 				fmt.Println("Run 'vpnerctl update --apply' to download and install it.")
 				return nil
 			}
-			return applyUpdate(ctx, client, latest, kn, withCLI, force, !noBackup)
+			return applyUpdate(ctx, client, latest, pkgName, kn, withCLI && !bundled, force, !noBackup)
 		},
 	}
 
 	cmd.Flags().BoolVar(&apply, "apply", false, "download and install the update")
 	cmd.Flags().BoolVar(&prerelease, "prerelease", false, "include pre-releases when picking the latest version")
 	cmd.Flags().BoolVar(&kn, "kn", false, "prefer the Keenetic (_kn) package variant")
-	cmd.Flags().BoolVar(&withCLI, "cli", false, "also replace the vpnerctl binary (large download)")
+	cmd.Flags().StringVar(&variant, "variant", "", "IPK variant: plain, cli, upx, cli-upx (default: keep installed variant)")
+	cmd.Flags().BoolVar(&withCLI, "cli", false, "also update a standalone vpnerctl (bundled clients update with the IPK)")
 	cmd.Flags().BoolVar(&force, "force", false, "install even if already up to date")
 	cmd.Flags().BoolVar(&noBackup, "no-backup", false, "skip backing up config files before installing")
 	cmd.Flags().StringVar(&repo, "repo", selfupdate.DefaultRepo, "GitHub owner/repo to check")
 	return cmd
 }
 
-func applyUpdate(ctx context.Context, client *http.Client, rel selfupdate.Release, preferKN, withCLI, force, doBackup bool) error {
+// Older installations have no marker and use the original vpnerd_ asset.
+// Never silently change variants when a release lacks the requested file.
+func updatePackage(dir, variant string) (name string, bundled bool, err error) {
+	if variant == "" {
+		data, err := os.ReadFile(filepath.Join(dir, "ipk-variant"))
+		if os.IsNotExist(err) {
+			return updatePkgName, false, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+		variant = strings.TrimSpace(string(data))
+	}
+	switch variant {
+	case "plain":
+		return updatePkgName, false, nil
+	case "upx", "cli", "cli-upx":
+		return updatePkgName + "-" + variant, strings.HasPrefix(variant, "cli"), nil
+	default:
+		return "", false, fmt.Errorf("unknown IPK variant %q (choose plain, cli, upx or cli-upx)", variant)
+	}
+}
+
+func applyUpdate(ctx context.Context, client *http.Client, rel selfupdate.Release, pkgName string, preferKN, withCLI, force, doBackup bool) error {
 	archTags := detectArchTags()
 	if len(archTags) == 0 {
 		return fmt.Errorf("could not detect the opkg architecture; run this on the router (needs opkg)")
 	}
 
-	asset, ok := rel.SelectIPK(updatePkgName, archTags, preferKN)
+	asset, ok := rel.SelectIPK(pkgName, archTags, preferKN)
 	if !ok {
-		return fmt.Errorf("no %s .ipk for architecture %v in release %s", updatePkgName, archTags, rel.TagName)
+		return fmt.Errorf("no %s .ipk for architecture %v in release %s", pkgName, archTags, rel.TagName)
 	}
 
 	if doBackup {
@@ -154,6 +183,11 @@ func updateCLIBinary(ctx context.Context, client *http.Client, rel selfupdate.Re
 	self, err = filepath.EvalSymlinks(self)
 	if err != nil {
 		return fmt.Errorf("resolve current binary: %w", err)
+	}
+	// A bundled vpnerctl resolves to the running daemon, including when
+	// switching to a package without a client. Never overwrite that file.
+	if strings.HasPrefix(filepath.Base(self), "vpnerd") {
+		return fmt.Errorf("cannot replace the shared daemon with a standalone client")
 	}
 	tmp := self + ".new"
 	fmt.Printf("Downloading %s (%s)...\n", asset.Name, humanBytes(uint64(asset.Size)))

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -101,7 +102,7 @@ func TestRenderConfigTProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseLink: %v", err)
 	}
-	data, _, err := renderConfig(l, 1080, true)
+	data, err := (&Manager{tproxyEnabled: true}).renderConfig(1080, buildOutbound(l))
 	if err != nil {
 		t.Fatalf("renderConfig: %v", err)
 	}
@@ -124,7 +125,8 @@ func TestRenderConfigHasNoVpnerMetadata(t *testing.T) {
 	t.Parallel()
 
 	l, _ := ParseLink("vless://uuid@example.com:443?type=tcp")
-	data, outbound, err := renderConfig(l, 1080, false)
+	outbound := buildOutbound(l)
+	data, err := (&Manager{}).renderConfig(1080, outbound)
 	if err != nil {
 		t.Fatalf("renderConfig: %v", err)
 	}
@@ -139,9 +141,9 @@ func TestRenderConfigHasNoVpnerMetadata(t *testing.T) {
 		}
 	}
 
-	users := outbound["settings"].(jobj)["vnext"].([]jobj)[0]["users"].([]jobj)
-	if users[0]["encryption"] != "none" {
-		t.Errorf("expected encryption=none, got %#v", users[0]["encryption"])
+	settings := outbound["settings"].(jobj)
+	if settings["encryption"] != "none" {
+		t.Errorf("expected encryption=none, got %#v", settings["encryption"])
 	}
 }
 
@@ -201,10 +203,57 @@ metadata:
 	if _, ok := top["metadata"]; ok {
 		t.Errorf("migrated config leaked metadata")
 	}
+	if _, _, err := mgr.prepareConfig("xray1"); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(filepath.Join(dir, "xray1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := decodeConfig(t, data).Outbounds[0]["settings"].(jobj)
+	if settings["address"] != "old.example.com" || settings["id"] != "33333333-3333-3333-3333-333333333333" || settings["encryption"] != "none" {
+		t.Fatal("legacy VLESS profile lost settings")
+	}
+}
+
+func TestXrayOutboundFormats(t *testing.T) {
+	mgr, err := newManager(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, protocol := range []Protocol{ProtoVLESS, ProtoVMESS, ProtoTrojan, ProtoSS} {
+		link := &Link{
+			Protocol: protocol, Address: "server.example", Port: 443, Security: "tls",
+			UUID: "00000000-0000-4000-8000-000000000001", Method: "aes-256-gcm", Password: "sample",
+		}
+		t.Run(string(protocol), func(t *testing.T) {
+			old := &Manager{legacySettings: true}
+			data, err := old.renderConfig(1080, buildOutbound(link))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ob := decodeConfig(t, data).Outbounds[0]
+			flattenSettings(ob)
+			if fingerprint(ob) != fingerprint(buildOutbound(link)) {
+				t.Fatal("settings changed after conversion")
+			}
+			t.Run("installed", func(t *testing.T) {
+				if _, err := exec.LookPath("xray"); err != nil {
+					t.Skip("xray is unavailable")
+				}
+				if err := mgr.checkXrayBinary(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := mgr.checkedConfig(link, 1080, ""); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
 }
 
 func TestCreateAndUpdatePreservePortAndAutoRun(t *testing.T) {
-	if err := checkXrayBinary(); err != nil {
+	if _, err := exec.LookPath("xray"); err != nil {
 		t.Skipf("xray binary unavailable: %v", err)
 	}
 	mgr, err := newManager(t.TempDir(), false)
@@ -212,13 +261,13 @@ func TestCreateAndUpdatePreservePortAndAutoRun(t *testing.T) {
 		t.Fatalf("newManager: %v", err)
 	}
 
-	name, err := mgr.Create("vless://uuid@old.example.com:8443?type=tcp&security=none#first", true)
+	name, err := mgr.Create("vless://uuid@old.example.com:8443?type=tcp&security=tls#first", true)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	before, _ := mgr.Get(name)
 
-	if err := mgr.Update(name, "vless://uuid@new.example.com:9443?type=tcp&security=none#second"); err != nil {
+	if err := mgr.Update(name, "vless://uuid@new.example.com:9443?type=tcp&security=tls#second"); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	after, _ := mgr.Get(name)

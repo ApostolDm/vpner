@@ -28,6 +28,14 @@ jobs:
       - name: build
         run: go build ./...
 
+      - uses: ./.github/actions/setup-upx
+
+      - name: Check Entware packages
+        run: |
+          export ARCH_LIST="$(go env GOARCH)" PKG_VERSION=ci
+          IPK_VARIANTS="plain cli upx cli-upx" ./make.sh
+          bash scripts/test-ipk.sh "$ARCH_LIST" "$PKG_VERSION"
+
       - name: test -race
         run: go test -race ./...
 

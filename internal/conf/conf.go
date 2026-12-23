@@ -142,7 +142,7 @@ func LoadFullConfig(path string) (*FullConfig, error) {
 	}
 	for j, raw := range cfg.Network.Exclude {
 		pattern := matcher.Normalize(raw)
-		if matcher.Validate(pattern) != nil || matcher.IsIP(pattern) || matcher.IsCIDR(pattern) || strings.Trim(pattern, "*.") == "" || strings.ContainsAny(pattern, ":@") {
+		if matcher.Validate(pattern) != nil || matcher.Network(pattern).IsValid() || strings.Trim(pattern, "*.") == "" || strings.ContainsAny(pattern, ":@") {
 			return nil, fmt.Errorf("network.exclude: expected a domain or wildcard pattern, got %q", raw)
 		}
 		cfg.Network.Exclude[j] = pattern

@@ -5,18 +5,29 @@ import "strings"
 type jobj = map[string]any
 
 func buildOutbound(l *Link) jobj {
-	switch l.Protocol {
-	case ProtoVMESS:
-		return vmessOutbound(l)
-	case ProtoSS:
-		return ssOutbound(l)
-	case ProtoTrojan:
-		return trojanOutbound(l)
-	case ProtoHysteria2:
+	if l.Protocol == ProtoHysteria2 {
 		return hysteria2Outbound(l)
-	default:
-		return vlessOutbound(l)
 	}
+	settings := jobj{"address": l.Address, "port": l.Port}
+	switch l.Protocol {
+	case ProtoTrojan:
+		settings["password"] = l.Password
+	case ProtoSS:
+		settings["method"], settings["password"] = l.Method, l.Password
+	case ProtoVMESS:
+		settings["id"], settings["security"] = l.UUID, firstNonEmpty(l.Cipher, "auto")
+		putInt(settings, "alterId", l.AlterID)
+	case ProtoVLESS:
+		settings["id"], settings["encryption"] = l.UUID, firstNonEmpty(l.Encryption, "none")
+		settings["level"] = 0
+		put(settings, "flow", l.Flow)
+	}
+	protocol := string(l.Protocol)
+	ob := jobj{"tag": firstNonEmpty(l.Tag, protocol), "protocol": protocol, "settings": settings}
+	if stream := buildStream(l); stream != nil {
+		ob["streamSettings"] = stream
+	}
+	return ob
 }
 
 func hysteria2Outbound(l *Link) jobj {
@@ -115,73 +126,6 @@ func firstNonEmptyList(values, fallback []string) []string {
 		return values
 	}
 	return fallback
-}
-
-func trojanOutbound(l *Link) jobj {
-	return proxyOutbound(l, "trojan", firstNonEmpty(l.Tag, "trojan"), jobj{
-		"servers": []jobj{{
-			"address":  l.Address,
-			"port":     l.Port,
-			"password": l.Password,
-		}},
-	})
-}
-
-func vlessOutbound(l *Link) jobj {
-	user := jobj{
-		"id":         l.UUID,
-		"encryption": firstNonEmpty(l.Encryption, "none"),
-		"level":      0,
-	}
-	if l.Flow != "" {
-		user["flow"] = l.Flow
-	}
-	return proxyOutbound(l, "vless", firstNonEmpty(l.Tag, "vless"), jobj{
-		"vnext": []jobj{{
-			"address": l.Address,
-			"port":    l.Port,
-			"users":   []jobj{user},
-		}},
-	})
-}
-
-func vmessOutbound(l *Link) jobj {
-	user := jobj{
-		"id":       l.UUID,
-		"security": firstNonEmpty(l.Cipher, "auto"),
-	}
-	if l.AlterID != 0 {
-		user["alterId"] = l.AlterID
-	}
-	return proxyOutbound(l, "vmess", firstNonEmpty(l.Tag, "vmess"), jobj{
-		"vnext": []jobj{{
-			"address": l.Address,
-			"port":    l.Port,
-			"users":   []jobj{user},
-		}},
-	})
-}
-
-func ssOutbound(l *Link) jobj {
-	server := jobj{
-		"address":  l.Address,
-		"port":     l.Port,
-		"method":   l.Method,
-		"password": l.Password,
-	}
-	return proxyOutbound(l, "shadowsocks", firstNonEmpty(l.Tag, "shadowsocks"), jobj{"servers": []jobj{server}})
-}
-
-func proxyOutbound(l *Link, protocol, tag string, settings jobj) jobj {
-	ob := jobj{
-		"tag":      tag,
-		"protocol": protocol,
-		"settings": settings,
-	}
-	if stream := buildStream(l); stream != nil {
-		ob["streamSettings"] = stream
-	}
-	return ob
 }
 
 func buildStream(l *Link) jobj {

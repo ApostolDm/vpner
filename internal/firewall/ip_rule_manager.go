@@ -79,20 +79,33 @@ func NewIpRuleManager(matcher DomainRuleMatcher, opts RuleRuntimeOptions, regist
 	}
 }
 
-func (m *IpRuleManager) ClampTTL(domain string) int {
-	if m == nil || m.matcher == nil {
-		return 0
+// DNSPolicy is evaluated against the current rules for each response, including
+// cache hits. Keep the route and its TTL/IPv6 decisions in the same snapshot.
+type DNSPolicy struct {
+	Domain                         string
+	DropAAAA, FailClosed, TrackIPs bool
+	TTL                            int
+	direct                         bool
+	vpnType, chain, rule           string
+}
+
+func (m *IpRuleManager) Policy(domain string) DNSPolicy {
+	if m == nil || m.matcher == nil || domain == "" {
+		return DNSPolicy{}
 	}
-	if m.excluded(domain) {
-		return directTimeout - directRefresh
+	p := DNSPolicy{Domain: matcher.Normalize(domain), FailClosed: m.killSwitch}
+	p.DropAAAA = !m.ipv6Enabled && m.defaultRoute.Load()
+	if m.excluded(p.Domain) {
+		p.direct, p.TrackIPs = true, true
+		p.TTL = directTimeout - directRefresh
+		return p
 	}
-	if m.dnsTTLClamp <= 0 {
-		return 0
+	p.vpnType, p.chain, p.rule, p.TrackIPs = m.matcher.MatchDomain(p.Domain)
+	if p.TrackIPs {
+		p.DropAAAA = !m.ipv6Enabled
+		p.TTL = m.dnsTTLClamp
 	}
-	if _, _, _, ok := m.matcher.MatchDomain(domain); !ok {
-		return 0
-	}
-	return m.dnsTTLClamp
+	return p
 }
 
 func (m *IpRuleManager) SetDefaultRoute(active bool) {
@@ -101,45 +114,23 @@ func (m *IpRuleManager) SetDefaultRoute(active bool) {
 	}
 }
 
-func (m *IpRuleManager) DropAAAA(domain string) bool {
-	if m == nil || m.ipv6Enabled || m.matcher == nil {
-		return false
-	}
-	if m.defaultRoute.Load() {
-		return true
-	}
-	if m.excluded(domain) {
-		return false
-	}
-	_, _, _, ok := m.matcher.MatchDomain(domain)
-	return ok
-}
-
-func (m *IpRuleManager) FailClosed() bool { return m != nil && m.killSwitch }
-
-// PrepareAnswers installs addresses before the DNS reply. Only schedule
-// post-reply work for legacy sets that may still have obsolete entries.
-func (m *IpRuleManager) PrepareAnswers(domain string, ips []net.IP) (needsSync bool, err error) {
-	return m.prepare(domain, ips, false)
+func (m *IpRuleManager) PrepareAnswers(p DNSPolicy, ips []net.IP) (bool, error) {
+	return m.prepare(p, ips, false)
 }
 
 func (m *IpRuleManager) ResyncAnswers(domain string, ips []net.IP) error {
-	_, err := m.prepare(domain, ips, true)
+	_, err := m.prepare(m.Policy(domain), ips, true)
 	return err
 }
 
-func (m *IpRuleManager) prepare(domain string, ips []net.IP, force bool) (bool, error) {
-	if m == nil || m.matcher == nil || len(ips) == 0 {
+func (m *IpRuleManager) prepare(p DNSPolicy, ips []net.IP, force bool) (bool, error) {
+	if !p.TrackIPs || len(ips) == 0 {
 		return false, nil
 	}
-	domain = matcher.Normalize(domain)
-	if m.excluded(domain) {
-		return false, m.prepareDirect(domain, ips, force)
+	if p.direct {
+		return false, m.prepareDirect(p.Domain, ips, force)
 	}
-	vpnType, chainName, rule, ok := m.matcher.MatchDomain(domain)
-	if !ok {
-		return false, nil
-	}
+	vpnType, chainName, rule, domain := p.vpnType, p.chain, p.rule, p.Domain
 	m.kickLegacySweeps(vpnType, chainName)
 	var needsSync bool
 	var errs []error
@@ -204,11 +195,10 @@ func (m *IpRuleManager) kickLegacySweeps(vpnType, chainName string) {
 	if m.entryTimeout <= 0 {
 		return
 	}
-	families := []bool{false}
-	if m.ipv6Enabled {
-		families = append(families, true)
-	}
-	for _, ipv6 := range families {
+	for _, ipv6 := range []bool{false, true} {
+		if ipv6 && !m.ipv6Enabled {
+			break
+		}
 		ipsetName, _, err := ipsetNameForFamily(vpnType, chainName, ipv6)
 		if err != nil {
 			continue
@@ -253,9 +243,9 @@ func ipsFingerprint(resolved []string) string {
 	if len(resolved) == 1 {
 		return resolved[0]
 	}
-	sorted := append([]string(nil), resolved...)
-	sort.Strings(sorted)
-	return strings.Join(sorted, ",")
+	// filterIPs owns this slice. Sorting it leaves the DNS answer untouched.
+	sort.Strings(resolved)
+	return strings.Join(resolved, ",")
 }
 
 func (m *IpRuleManager) refreshWindow() time.Duration {
@@ -277,25 +267,19 @@ func (m *IpRuleManager) refreshWindow() time.Duration {
 }
 
 func (m *IpRuleManager) SyncFromAnswers(domain string, ips []net.IP) error {
-	if m == nil || m.matcher == nil || len(ips) == 0 || m.entryTimeout > 0 || m.excluded(domain) {
+	if m == nil || len(ips) == 0 || m.entryTimeout > 0 {
 		return nil
 	}
-	domain = matcher.Normalize(domain)
-	vpnType, chainName, rule, ok := m.matcher.MatchDomain(domain)
-	if !ok {
+	p := m.Policy(domain)
+	if !p.TrackIPs || p.direct {
 		return nil
 	}
-
-	v4 := filterIPs(ips, false)
-	if len(v4) > 0 {
-		if err := m.syncResolvedIPs(vpnType, chainName, rule, domain, v4, false); err != nil {
-			return err
+	for _, v6 := range []bool{false, true} {
+		if v6 && !m.ipv6Enabled {
+			break
 		}
-	}
-	if m.ipv6Enabled {
-		v6 := filterIPs(ips, true)
-		if len(v6) > 0 {
-			if err := m.syncResolvedIPs(vpnType, chainName, rule, domain, v6, true); err != nil {
+		if resolved := filterIPs(ips, v6); len(resolved) > 0 {
+			if err := m.syncResolvedIPs(p.vpnType, p.chain, p.rule, p.Domain, resolved, v6); err != nil {
 				return err
 			}
 		}
@@ -529,14 +513,9 @@ func removeMatchingEntries(registry *IPSetRegistry, name string, debug bool, mat
 func filterIPs(ips []net.IP, ipv6 bool) []string {
 	out := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		if ipv6 {
-			if ip.To4() != nil {
-				continue
-			}
-		} else if ip.To4() == nil {
-			continue
+		if ip != nil && (ip.To4() == nil) == ipv6 {
+			out = append(out, ip.String())
 		}
-		out = append(out, ip.String())
 	}
 	return out
 }

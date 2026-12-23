@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/conf"
+	"github.com/ApostolDmitry/vpner/internal/firewall"
 	"github.com/ApostolDmitry/vpner/internal/logx"
 	"github.com/ApostolDmitry/vpner/internal/matcher"
 	"github.com/miekg/dns"
@@ -42,16 +43,9 @@ type compiledResolverRule struct {
 }
 
 type IPSyncer interface {
-	PrepareAnswers(domain string, ips []net.IP) (needsSync bool, err error)
+	Policy(domain string) firewall.DNSPolicy
+	PrepareAnswers(firewall.DNSPolicy, []net.IP) (needsSync bool, err error)
 	SyncFromAnswers(domain string, ips []net.IP) error
-}
-
-type aaaaFilter interface {
-	DropAAAA(domain string) bool
-}
-
-type ttlClamper interface {
-	ClampTTL(domain string) int
 }
 
 type Server struct {
@@ -78,10 +72,6 @@ func (s *Server) Stats() QueryStats {
 		Servfail:  s.metrics.servfail.Load(),
 		NXDomain:  s.metrics.nxdomain.Load(),
 	}
-}
-
-func NewServer(cfg conf.ServerConfig, ipManager IPSyncer, resolver *Upstream) *Server {
-	return newServer(cfg, ipManager, resolver, compileResolvers(cfg.CustomResolve))
 }
 
 func newServer(cfg conf.ServerConfig, ipManager IPSyncer, resolver *Upstream, rules []compiledResolverRule) *Server {
@@ -196,7 +186,7 @@ func (s *Server) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 	domain := extractDomain(r)
 	custom := matchCustomResolver(s.customRules, domain)
 	if (custom == "" && localOnly(domain, r.Question[0].Qtype)) ||
-		(r.Question[0].Qtype == dns.TypeAAAA && s.dropAAAA(domain)) {
+		(r.Question[0].Qtype == dns.TypeAAAA && s.policy(domain).DropAAAA) {
 		msg := new(dns.Msg).SetReply(r)
 		msg.RecursionAvailable = true
 		reply(msg)
@@ -213,18 +203,24 @@ func (s *Server) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 	if msg.Rcode == dns.RcodeNameError {
 		s.metrics.nxdomain.Add(1)
 	}
-	s.maybeStripAAAA(domain, msg)
-	s.maybeClampTTL(domain, msg)
+	// Rules can change while waiting for an upstream response.
+	policy := s.policy(domain)
+	if policy.DropAAAA {
+		stripAAAA(msg)
+	}
+	if policy.TTL > 0 {
+		clampMsgTTL(msg, uint32(policy.TTL))
+	}
 
 	var ips []net.IP
 	var needsSync bool
-	if s.ipManager != nil && domain != "" && msg.Rcode == dns.RcodeSuccess {
+	if policy.TrackIPs && msg.Rcode == dns.RcodeSuccess {
 		ips = extractIPs(msg)
 		if len(ips) != 0 {
-			needsSync, err = s.ipManager.PrepareAnswers(domain, ips)
+			needsSync, err = s.ipManager.PrepareAnswers(policy, ips)
 			if err != nil {
 				logx.Warnf("DNS route installation failed: %v", err)
-				if p, ok := s.ipManager.(interface{ FailClosed() bool }); ok && p.FailClosed() {
+				if policy.FailClosed {
 					servfail()
 					return
 				}
@@ -281,10 +277,7 @@ func (s *Server) lookup(r *dns.Msg, custom string) (*dns.Msg, error) {
 		var err error
 		if custom != "" {
 			query.Id = dns.Id()
-			msg, err = exchangeDNS("udp", custom, query, s.customTimeout)
-			if err == nil && msg.Truncated {
-				msg, err = exchangeDNS("tcp", custom, query, s.customTimeout)
-			}
+			msg, err = exchangeDNS(custom, query, s.customTimeout, false)
 			s.metrics.custom.Add(1)
 		} else {
 			msg, err = s.resolver.forwardQuery(context.Background(), query)
@@ -319,19 +312,11 @@ func (s *Server) processDomainAnswers(domain string, ips []net.IP) {
 	}
 }
 
-func (s *Server) maybeClampTTL(domain string, msg *dns.Msg) {
-	if domain == "" || msg == nil {
-		return
+func (s *Server) policy(domain string) firewall.DNSPolicy {
+	if s.ipManager == nil || domain == "" {
+		return firewall.DNSPolicy{}
 	}
-	clamper, ok := s.ipManager.(ttlClamper)
-	if !ok {
-		return
-	}
-	limit := clamper.ClampTTL(domain)
-	if limit <= 0 {
-		return
-	}
-	clampMsgTTL(msg, uint32(limit))
+	return s.ipManager.Policy(domain)
 }
 
 func clampMsgTTL(m *dns.Msg, limit uint32) {

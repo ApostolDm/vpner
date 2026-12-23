@@ -7,17 +7,37 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"syscall"
 
 	"github.com/ApostolDmitry/vpner/internal/agent"
 	"github.com/ApostolDmitry/vpner/internal/buildinfo"
 	"github.com/ApostolDmitry/vpner/internal/conf"
+	"github.com/ApostolDmitry/vpner/internal/hookcli"
 	"github.com/ApostolDmitry/vpner/internal/logsyslog"
 	"github.com/ApostolDmitry/vpner/internal/logx"
 )
 
+// Only the IPKs built with the withcli tag link the management commands.
+var runCLI func()
+
 func main() {
+	name := filepath.Base(os.Args[0])
+	if name == "vpnerctl" {
+		if runCLI == nil {
+			fmt.Fprintln(os.Stderr, "This vpnerd build does not include vpnerctl")
+			os.Exit(1)
+		}
+		runCLI()
+		return
+	}
+	if name == "vpnerhookcli" || strings.HasPrefix(name, "vpnerhookcli-") {
+		hookcli.Execute()
+		return
+	}
+
 	var configFile, logLevel string
 	var showVersion, checkConfig bool
 	flag.BoolVar(&checkConfig, "check-config", false, "validate configuration without starting services")

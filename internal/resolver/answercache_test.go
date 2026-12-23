@@ -2,7 +2,9 @@ package resolver
 
 import (
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -23,6 +25,42 @@ func positiveA(name string, ttl uint32) *dns.Msg {
 		A:   net.ParseIP("1.2.3.4"),
 	})
 	return m
+}
+
+func TestAnswerCacheWireLimit(t *testing.T) {
+	c := newAnswerCache(0)
+	txt := &dns.TXT{Hdr: dns.RR_Header{Name: "large.test.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 300}}
+	for range 60 {
+		txt.Txt = append(txt.Txt, strings.Repeat("x", 200))
+	}
+	for i := range 200 {
+		msg := positiveA(fmt.Sprintf("%d.test", i), 300)
+		msg.Extra = []dns.RR{txt}
+		c.put(msg)
+	}
+	check := func() {
+		t.Helper()
+		total := 0
+		for _, e := range c.entries {
+			total += cap(e.wire)
+		}
+		if c.order.Len() != len(c.entries) || total != c.wireBytes || total > answerCacheWireLimit {
+			t.Fatalf("entries=%d order=%d retained=%d counted=%d", len(c.entries), c.order.Len(), total, c.wireBytes)
+		}
+	}
+	check()
+	last := positiveA("199.test", 300)
+	key := cacheKey(last)
+	if c.entries[cacheKey(positiveA("0.test", 300))] != nil || c.get(key, last) == nil {
+		t.Fatal("expected the oldest response to be evicted and the newest retained")
+	}
+	c.put(last)
+	check()
+	c.entries[key].storedAt = time.Now().Add(-time.Hour)
+	if c.get(key, last) != nil {
+		t.Fatal("expired answer returned")
+	}
+	check()
 }
 
 func TestAnswerCacheHitMirrorsIdAndDecrementsTTL(t *testing.T) {
@@ -218,16 +256,64 @@ func TestCustomCacheLifetimeAndScope(t *testing.T) {
 	}
 }
 
+func listenTestUDP(t *testing.T) net.PacketConn {
+	t.Helper()
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		t.Skipf("loopback UDP unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return udp
+}
+
+func serveTestDNS(t *testing.T, server *dns.Server) {
+	t.Helper()
+	go func() {
+		if err := server.ActivateAndServe(); err != nil {
+			t.Error(err)
+		}
+	}()
+	t.Cleanup(func() { _ = server.Shutdown() })
+}
+
+func TestBootstrapRetriesOnlyTruncatedResponse(t *testing.T) {
+	udp := listenTestUDP(t)
+	addr := udp.LocalAddr().String()
+	tcp, err := net.Listen("tcp4", addr)
+	if err != nil {
+		udp.Close()
+		t.Fatal(err)
+	}
+	var datagrams, retries atomic.Int32
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		reply := new(dns.Msg).SetReply(q)
+		if w.RemoteAddr().Network() == "udp" {
+			datagrams.Add(1)
+			reply.Truncated = q.Question[0].Qtype == dns.TypeA
+		} else {
+			retries.Add(1)
+			reply.Answer = positiveA(q.Question[0].Name, 90).Answer
+		}
+		if err := w.WriteMsg(reply); err != nil {
+			t.Error(err)
+		}
+	})
+	serveTestDNS(t, &dns.Server{PacketConn: udp, Handler: handler})
+	serveTestDNS(t, &dns.Server{Listener: tcp, Handler: handler})
+	r := &Upstream{}
+	r.config.BootstrapTimeout, r.config.CacheTTL = 2, 300
+	ips, ttl, err := r.queryBootstrap(addr, "dns.example")
+	if err != nil || len(ips) != 1 || ips[0].String() != "1.2.3.4" || ttl != 90*time.Second || datagrams.Load() != 2 || retries.Load() != 1 {
+		t.Fatalf("ips=%v ttl=%v udp=%d tcp=%d err=%v", ips, ttl, datagrams.Load(), retries.Load(), err)
+	}
+}
+
 func TestCustomDNSReusesOnlySameResolver(t *testing.T) {
 	start := func(ip string) (string, *atomic.Int32) {
 		t.Helper()
-		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-			t.Skipf("loopback UDP unavailable: %v", err)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		conn := listenTestUDP(t)
 		var count atomic.Int32
 		server := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 			count.Add(1)
@@ -237,12 +323,7 @@ func TestCustomDNSReusesOnlySameResolver(t *testing.T) {
 				t.Error(err)
 			}
 		})}
-		go func() {
-			if err := server.ActivateAndServe(); err != nil {
-				t.Error(err)
-			}
-		}()
-		t.Cleanup(func() { _ = server.Shutdown() })
+		serveTestDNS(t, server)
 		return conn.LocalAddr().String(), &count
 	}
 	first, n1 := start("192.0.2.1")

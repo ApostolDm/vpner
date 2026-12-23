@@ -23,10 +23,6 @@ func directSet(f ipFamily) (string, string) {
 }
 
 func (m *IpRuleManager) excluded(domain string) bool {
-	if len(m.exclude) == 0 {
-		return false
-	}
-	domain = matcher.Normalize(domain)
 	for _, pattern := range m.exclude {
 		if matcher.Match(pattern, domain) {
 			return true
@@ -83,7 +79,7 @@ func (m *IpRuleManager) PruneExcluded(groups []RuleGroup) error {
 			}
 			err = removeMatchingEntries(m.registry, name, m.ipsetDebug, func(comment string) bool {
 				_, domain, ok := strings.Cut(comment, ipsetCommentDomainPart)
-				return ok && strings.HasPrefix(comment, ipsetCommentPrefix) && m.excluded(domain)
+				return ok && strings.HasPrefix(comment, ipsetCommentPrefix) && m.excluded(matcher.Normalize(domain))
 			})
 			if err != nil {
 				return err

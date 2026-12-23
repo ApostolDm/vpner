@@ -88,27 +88,15 @@ func legacyOutboundInfo(outbounds []map[string]any) (protocol, host string, port
 	}
 	ob := outbounds[0]
 	protocol, _ = ob["protocol"].(string)
-	settings, _ := ob["settings"].(map[string]any)
-	switch protocol {
-	case "vmess", "vless":
-		host, port = serverFromList(settings["vnext"])
-	case "shadowsocks":
-		host, port = serverFromList(settings["servers"])
+	settings, _ := ob["settings"].(jobj)
+	for _, key := range []string{"vnext", "servers"} {
+		if list, _ := settings[key].([]any); len(list) > 0 {
+			settings, _ = list[0].(jobj)
+			break
+		}
 	}
-	return
-}
-
-func serverFromList(v any) (host string, port int) {
-	list, ok := v.([]any)
-	if !ok || len(list) == 0 {
-		return
-	}
-	first, ok := list[0].(map[string]any)
-	if !ok {
-		return
-	}
-	host, _ = first["address"].(string)
-	return host, numericPort(first["port"])
+	host, _ = settings["address"].(string)
+	return protocol, host, numericPort(settings["port"])
 }
 
 func legacyInboundPort(inbounds []map[string]any) int {

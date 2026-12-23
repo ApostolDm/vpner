@@ -4,7 +4,7 @@
 
 **vpner routes selected sites through a VPN on your router.** Other sites use your regular internet connection. One set of rules covers every device on the selected network. Your phone, TV and computer need no extra software.
 
-Start by [installing vpner on Keenetic with Entware](docs/keenetic.md). Devices on your home network must use the router for DNS.
+Start by [installing vpner on Keenetic with Entware](docs/keenetic.md). For a first install, choose `vpnerd-cli` to get the `vpnerctl` command in the same package. Devices on your home network must use the router for DNS.
 
 ## Route one site through your VPN
 

@@ -4,8 +4,10 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/conf"
+	"github.com/ApostolDmitry/vpner/internal/firewall"
 	"github.com/miekg/dns"
 )
 
@@ -13,15 +15,24 @@ type recordingSyncer struct {
 	mu       sync.Mutex
 	prepared []string
 	synced   chan string
+	manager  *firewall.IpRuleManager
 }
 
-func (r *recordingSyncer) PrepareAnswers(domain string, ips []net.IP) (bool, error) {
+func (r *recordingSyncer) Policy(domain string) firewall.DNSPolicy {
+	if r.manager != nil {
+		return r.manager.Policy(domain)
+	}
+	return firewall.DNSPolicy{Domain: domain, TrackIPs: true}
+}
+
+func (r *recordingSyncer) PrepareAnswers(policy firewall.DNSPolicy, ips []net.IP) (bool, error) {
+	domain := policy.Domain
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, ip := range ips {
 		r.prepared = append(r.prepared, domain+"/"+ip.String())
 	}
-	return true, nil
+	return r.synced != nil, nil
 }
 
 func (r *recordingSyncer) SyncFromAnswers(domain string, ips []net.IP) error {
@@ -58,11 +69,11 @@ func (w *recordingWriter) Close() error { return nil }
 
 func newTestServer(syncer IPSyncer) *Server {
 	cache := true
-	return NewServer(conf.ServerConfig{
+	return newServer(conf.ServerConfig{
 		Port:              5300,
 		MaxConcurrentConn: 4,
 		Cache:             &cache,
-	}, syncer, nil)
+	}, syncer, nil, nil)
 }
 
 func buildCachedAnswer(domain string, ip string) *dns.Msg {
@@ -107,65 +118,56 @@ func TestCacheHitProgramsRouteBeforeReply(t *testing.T) {
 		if domain != "blocked.example.com" {
 			t.Fatalf("unexpected synced domain: %s", domain)
 		}
-	default:
-		if domain := <-syncer.synced; domain != "blocked.example.com" {
-			t.Fatalf("unexpected synced domain: %s", domain)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for route sync")
+	}
+}
+
+type mutableRules struct {
+	active bool
+	calls  int
+}
+
+func (r *mutableRules) MatchDomain(domain string) (string, string, string, bool) {
+	r.calls++
+	return "Wireguard", "wg0", domain, r.active
+}
+
+func TestCacheHitUsesCurrentRules(t *testing.T) {
+	rules := &mutableRules{}
+	syncer := &recordingSyncer{manager: firewall.NewIpRuleManager(rules, firewall.RuleRuntimeOptions{DNSTTLClamp: 120}, nil)}
+	s := newTestServer(syncer)
+	req := new(dns.Msg).SetQuestion("site.example.", dns.TypeA)
+	s.cache.put(positiveA("site.example", 300))
+	for i, step := range []struct {
+		active bool
+		routes int
+	}{{false, 0}, {true, 1}, {false, 1}} {
+		rules.active = step.active
+		w := &recordingWriter{syncer: syncer}
+		s.handleDNSRequest(w, req)
+		if len(w.written) != 1 || len(w.written[0].Answer) != 1 || rules.calls != i+1 {
+			t.Fatalf("step %d: expected one answer and one rule lookup", i)
+		}
+		ttl := w.written[0].Answer[0].Header().Ttl
+		if (step.active && ttl != 120) || (!step.active && ttl <= 120) || w.preparedAtWrite != step.routes {
+			t.Fatalf("step %d: TTL=%d, prepared routes=%d", i, ttl, w.preparedAtWrite)
 		}
 	}
 }
 
-type clampSyncer struct {
-	recordingSyncer
-	clamp   int
-	matched string
-}
-
-func (c *clampSyncer) ClampTTL(domain string) int {
-	if domain != c.matched {
-		return 0
-	}
-	return c.clamp
-}
-
-func TestMaybeClampTTL(t *testing.T) {
-	t.Parallel()
-
-	syncer := &clampSyncer{clamp: 120, matched: "blocked.example.com"}
-	s := newTestServer(syncer)
-
+func TestClampTTL(t *testing.T) {
 	msg := buildCachedAnswer("blocked.example.com", "203.0.113.9")
 	opt := new(dns.OPT)
-	opt.Hdr.Name = "."
-	opt.Hdr.Rrtype = dns.TypeOPT
-	opt.Hdr.Ttl = 4096
-	msg.Extra = append(msg.Extra, opt)
-
-	s.maybeClampTTL("blocked.example.com", msg)
-	if got := msg.Answer[0].Header().Ttl; got != 120 {
-		t.Fatalf("matched domain TTL must be clamped to 120, got %d", got)
+	opt.Hdr = dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Ttl: 4096}
+	msg.Extra = []dns.RR{opt}
+	clampMsgTTL(msg, 120)
+	if msg.Answer[0].Header().Ttl != 120 || opt.Hdr.Ttl != 4096 {
+		t.Fatal("incorrect TTL clamp")
 	}
-	if got := msg.Extra[0].Header().Ttl; got != 4096 {
-		t.Fatalf("OPT pseudo-record must not be touched, got %d", got)
-	}
-
-	other := buildCachedAnswer("other.example.com", "203.0.113.10")
-	s.maybeClampTTL("other.example.com", other)
-	if got := other.Answer[0].Header().Ttl; got != 300 {
-		t.Fatalf("unmatched domain TTL must stay 300, got %d", got)
-	}
-
-	short := buildCachedAnswer("blocked.example.com", "203.0.113.9")
-	short.Answer[0].Header().Ttl = 60
-	s.maybeClampTTL("blocked.example.com", short)
-	if got := short.Answer[0].Header().Ttl; got != 60 {
-		t.Fatalf("TTL below the clamp must stay unchanged, got %d", got)
-	}
-
-	plain := newTestServer(&recordingSyncer{})
-	unclamped := buildCachedAnswer("blocked.example.com", "203.0.113.9")
-	plain.maybeClampTTL("blocked.example.com", unclamped)
-	if got := unclamped.Answer[0].Header().Ttl; got != 300 {
-		t.Fatalf("syncer without ClampTTL must leave TTLs untouched, got %d", got)
+	clampMsgTTL(msg, 180)
+	if msg.Answer[0].Header().Ttl != 120 {
+		t.Fatal("clamp extended the TTL")
 	}
 }
 

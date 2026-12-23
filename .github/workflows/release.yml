@@ -6,6 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+env:
+  GOMIPS: softfloat
+
 jobs:
   packages:
     name: package ${{ matrix.pkgarch }}
@@ -30,14 +33,27 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build opkg package
-        run: ARCH_LIST="${{ matrix.goarch }}:${{ matrix.pkgarch }}" GOOS=linux ./make.sh
+      - uses: ./.github/actions/setup-upx
+
+      - name: Build all four Entware packages
+        env:
+          ARCH_LIST: "${{ matrix.goarch }}:${{ matrix.pkgarch }}"
+          IPK_VARIANTS: plain cli upx cli-upx
+          GOOS: linux
+        run: ./make.sh
+
+      - name: Run packaged commands under QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          bash scripts/test-ipk.sh "${{ matrix.pkgarch }}" "$(git describe --tags --always)"
 
       - name: Collect artifacts
         run: |
           mkdir -p out
           cp build/*.ipk out/
-          GOOS=linux GOARCH=${{ matrix.goarch }} go build -ldflags="-s -w" \
+          GOOS=linux GOARCH=${{ matrix.goarch }} go build -trimpath -tags grpcnotrace \
+            -ldflags="-s -w -X github.com/ApostolDmitry/vpner/internal/buildinfo.Version=$(git describe --tags --always)" \
             -o "out/vpnerhookcli-${{ matrix.pkgarch }}" ./cmd/vpnerhookcli
 
       - name: Upload
@@ -56,6 +72,8 @@ jobs:
         include:
           - { goos: linux, goarch: amd64 }
           - { goos: linux, goarch: arm64 }
+          - { goos: linux, goarch: mipsle }
+          - { goos: linux, goarch: mips }
           - { goos: darwin, goarch: arm64 }
           - { goos: windows, goarch: amd64 }
     steps:
@@ -77,7 +95,9 @@ jobs:
           if [ "${{ matrix.goos }}" = "windows" ]; then
             bin="${bin}.exe"
           fi
-          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -ldflags="-s -w" -o "$bin" ./cmd/vpnerctl
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -tags grpcnotrace \
+            -ldflags="-s -w -X github.com/ApostolDmitry/vpner/internal/buildinfo.Version=$(git describe --tags --always)" \
+            -o "$bin" ./cmd/vpnerctl
 
       - name: Upload
         uses: actions/upload-artifact@v7

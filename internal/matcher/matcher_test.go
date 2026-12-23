@@ -34,6 +34,25 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestNetworkOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"192.0.2.7", "::ffff:192.0.2.7", true},
+		{"192.0.2.0/24", "::ffff:192.0.2.128/121", true},
+		{"192.0.2.1/24", "192.0.3.0/24", false},
+		{"2001:db8::/32", "2001:db8:0:1::/64", true},
+		{"2001:db8::/32", "2001:db9::1", false},
+		{"::/0", "0.0.0.0/0", false},
+		{"*.example", "192.0.2.0/24", false},
+	} {
+		if Overlap(tc.a, tc.b) != tc.want || Overlap(tc.b, tc.a) != tc.want {
+			t.Errorf("overlap of %s and %s should be %v", tc.a, tc.b, tc.want)
+		}
+	}
+}
+
 func TestOverlapAndMatch(t *testing.T) {
 	t.Parallel()
 

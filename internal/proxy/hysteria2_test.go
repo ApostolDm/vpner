@@ -31,7 +31,7 @@ func TestHysteria2TLSName(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			data, _, err := renderConfig(l, 13747, true)
+			data, err := (&Manager{tproxyEnabled: true}).renderConfig(13747, buildOutbound(l))
 			if err != nil {
 				t.Fatal(err)
 			}

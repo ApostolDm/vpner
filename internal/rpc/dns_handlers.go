@@ -170,7 +170,7 @@ func (s *VpnerServer) resolvableHosts() []string {
 
 func resolvableHost(pattern string) string {
 	pattern = strings.TrimSpace(pattern)
-	if pattern == "" || matcher.IsIP(pattern) || matcher.IsCIDR(pattern) {
+	if pattern == "" || matcher.Network(pattern).IsValid() {
 		return ""
 	}
 	if !strings.Contains(pattern, "*") {

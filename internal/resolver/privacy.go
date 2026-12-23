@@ -80,11 +80,6 @@ func localOnly(domain string, qtype uint16) bool {
 	return false
 }
 
-func (s *Server) dropAAAA(domain string) bool {
-	f, ok := s.ipManager.(aaaaFilter)
-	return ok && domain != "" && f.DropAAAA(domain)
-}
-
 func binding(rr dns.RR) *dns.SVCB {
 	switch r := rr.(type) {
 	case *dns.SVCB:
@@ -95,10 +90,7 @@ func binding(rr dns.RR) *dns.SVCB {
 	return nil
 }
 
-func (s *Server) maybeStripAAAA(domain string, msg *dns.Msg) {
-	if msg == nil || !s.dropAAAA(domain) {
-		return
-	}
+func stripAAAA(msg *dns.Msg) {
 	for _, section := range []*[]dns.RR{&msg.Answer, &msg.Ns, &msg.Extra} {
 		filtered := (*section)[:0]
 		for _, rr := range *section {

@@ -45,12 +45,12 @@ func TestExcludeAndNormalizedRules(t *testing.T) {
 	}
 	mgr := NewIpRuleManager(rules, RuleRuntimeOptions{Exclude: []string{"cp.demo.test", "*.local.demo.example"}}, nil)
 	for _, name := range []string{"CP.Demo.test.", "x.local.demo.example", "local.demo.example"} {
-		if !mgr.excluded(name) || mgr.DropAAAA(name) {
+		if p := mgr.Policy(name); !p.direct || !p.TrackIPs || p.DropAAAA || p.TTL != directTimeout-directRefresh {
 			t.Errorf("not excluded: %s", name)
 		}
 	}
 	for _, name := range []string{"x.cp.demo.test", "cp.demo.test.example", "WWW.DEMO.TEST."} {
-		if mgr.excluded(name) || !mgr.DropAAAA(name) {
+		if p := mgr.Policy(name); p.direct || !p.TrackIPs || !p.DropAAAA {
 			t.Errorf("not protected: %s", name)
 		}
 	}
