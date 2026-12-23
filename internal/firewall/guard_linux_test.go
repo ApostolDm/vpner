@@ -151,7 +151,23 @@ func TestGuardNetns(t *testing.T) {
 
 	const name = "vpner-OpenVPN-test"
 	must(m.EnsureMarkIPSets(name))
-	must(m.AddMarkRoute(vpnkind.OpenVPN, name, []string{"br0"}, "tun0"))
+	must(m.AddMarkRoute(vpnkind.OpenVPN, name, []string{"br0", "br1"}, "tun0"))
+	chain := m.routingV4[name].ChainName
+	for _, damage := range []string{
+		"iptables -t mangle -F " + chain,
+		"iptables -t mangle -D PREROUTING -i br1 -j " + chain,
+		"iptables -t mangle -A PREROUTING -i br1 -j " + chain,
+	} {
+		command(damage)
+		if m.RoutingIntact() {
+			t.Fatalf("missed partial ruleset reset: %s", damage)
+		}
+		m.RestoreRouting(tableMangle, true, false)
+		m.RestoreRouting(tableMangle, true, false)
+		if !m.RoutingIntact() {
+			t.Fatalf("failed to restore both LANs after %s", damage)
+		}
+	}
 	_, err = m.SetDefaultTarget(vpnkind.OpenVPN, name)
 	must(err)
 	session, err = net.DialUDP("udp", &net.UDPAddr{IP: net.ParseIP("192.0.2.2")}, &net.UDPAddr{IP: net.ParseIP(public), Port: 443})

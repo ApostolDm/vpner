@@ -20,7 +20,16 @@ type Runtime struct {
 
 func NewRuntime(opts ResolvedOptions) (*Runtime, error) {
 	target := dialTarget(opts)
-	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	if opts.SSH != "" {
+		dial, err := sshDialer(opts.SSH, opts.SSHKnownHosts)
+		if err != nil {
+			return nil, err
+		}
+		dialOpts = append(dialOpts, grpc.WithContextDialer(dial))
+		opts.Password = ""
+	}
+	conn, err := grpc.NewClient(target, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", target, err)
 	}
@@ -36,6 +45,9 @@ func NewRuntime(opts ResolvedOptions) (*Runtime, error) {
 }
 
 func dialTarget(opts ResolvedOptions) string {
+	if opts.SSH != "" {
+		return "passthrough:///vpner-ssh"
+	}
 	if opts.Unix != "" {
 		if strings.HasPrefix(opts.Unix, "unix://") {
 			return opts.Unix

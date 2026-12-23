@@ -24,6 +24,7 @@ type ServerConfig struct {
 
 type UpstreamConfig struct {
 	Servers            []string `yaml:"servers"`
+	FailoverOnly       bool     `yaml:"failover-only"`
 	Resolvers          []string `yaml:"resolvers"`
 	CacheTTL           int      `yaml:"cache-ttl"`
 	InsecureSkipVerify bool     `yaml:"insecure-skip-verify"`

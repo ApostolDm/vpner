@@ -19,7 +19,8 @@ import (
 
 func main() {
 	var configFile, logLevel string
-	var showVersion bool
+	var showVersion, checkConfig bool
+	flag.BoolVar(&checkConfig, "check-config", false, "validate configuration without starting services")
 	flag.StringVar(&configFile, "config", "/opt/etc/vpner/vpner.yaml", "config file path")
 	flag.StringVar(&configFile, "c", "/opt/etc/vpner/vpner.yaml", "config file path (shorthand)")
 	flag.StringVar(&logLevel, "log-level", "info", "log level: error, warn, info, debug")
@@ -28,6 +29,18 @@ func main() {
 
 	if showVersion {
 		fmt.Println("vpnerd", buildinfo.String())
+		return
+	}
+	if checkConfig {
+		if _, err := conf.LoadFullConfig(configFile); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := conf.CheckKnownFields(configFile); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("configuration OK")
 		return
 	}
 

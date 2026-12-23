@@ -2,7 +2,7 @@
 
 [Первое правило](../README.ru.md) · [Установка и обновление](keenetic.ru.md) · [English](guide.md)
 
-[Исключения](#exclude) · [Весь трафик](#route-all) · [Kill Switch](#kill-switch) · [Xray](#xray) · [UDP](#udp) · [Списки сайтов](#lists) · [Диагностика](#help)
+[Исключения](#exclude) · [Весь трафик](#route-all) · [Kill Switch](#kill-switch) · [Xray](#xray) · [UDP](#udp) · [Списки сайтов](#lists) · [SSH](#управление-по-ssh) · [Резервный DNS](#резервный-dns) · [Диагностика](#help)
 
 Команды выполняйте в Entware. Подставляйте имя своего подключения вместо `Wireguard0` или `xray1`.
 
@@ -101,6 +101,35 @@ video.example.net
 ```
 
 Добавьте список командой `vpnerctl unblock import-file --chain Wireguard0 --file /tmp/rules.txt`. Для удаления тех же правил выполните `vpnerctl unblock delete-file --file /tmp/rules.txt`.
+
+## Управление по SSH
+
+Можно запускать `vpnerctl` на компьютере, оставив `grpc.tcp.enabled: false` на роутере. Нужен вход по SSH с ключом, проверенный ключ роутера в `known_hosts` и пакет `socat` в Entware. На роутере должен работать локальный сокет `/tmp/vpner.sock`.
+
+На компьютере замените `router` именем из настроек SSH и проверьте подключение.
+
+```sh
+vpnerctl --ssh router status
+```
+
+Чтобы не указывать `--ssh` каждый раз, сохраните настройки в `~/.vpner.cnf`. Удалите старые поля `addr`, `unix` и `password`. Можно сохранить `default-chain`.
+
+```yaml
+ssh: router
+timeout: 12s
+```
+
+Если ключ роутера хранится в отдельном файле, укажите путь в поле `ssh-known-hosts`. При ошибке SSH клиент не переключается на TCP.
+
+## Резервный DNS
+
+Укажите два HTTPS-адреса в `doh.servers` по порядку и задайте `doh.failover-only: true`. Запрос уйдёт на следующий сервер при сбое соединения, тайм-ауте, некорректном ответе или `SERVFAIL`. При `NXDOMAIN` и `REFUSED` повторного запроса нет.
+
+Перед перезапуском проверьте файл на роутере. Команда не запускает вторую копию службы.
+
+```sh
+/opt/etc/vpner/vpnerd --check-config
+```
 
 <a name="help"></a>
 

@@ -2,7 +2,7 @@
 
 [First rule](../README.md) · [Installation and updates](keenetic.md) · [Русский](guide.ru.md)
 
-[Exceptions](#exclude) · [Full tunnel](#route-all) · [Kill switch](#kill-switch) · [Xray](#xray) · [UDP](#udp) · [Site lists](#lists) · [Troubleshooting](#help)
+[Exceptions](#exclude) · [Full tunnel](#route-all) · [Kill switch](#kill-switch) · [Xray](#xray) · [UDP](#udp) · [Site lists](#lists) · [SSH](#manage-vpner-over-ssh) · [Backup DNS](#backup-dns) · [Troubleshooting](#help)
 
 Run commands in Entware. Replace `Wireguard0` or `xray1` with your connection name.
 
@@ -101,6 +101,35 @@ video.example.net
 ```
 
 Import the list with `vpnerctl unblock import-file --chain Wireguard0 --file /tmp/rules.txt`. To remove the same rules, run `vpnerctl unblock delete-file --file /tmp/rules.txt`.
+
+## Manage vpner over SSH
+
+Run `vpnerctl` on your computer with `grpc.tcp.enabled: false` on the router. You need key-based SSH login, a verified router host key in `known_hosts`, and the Entware package `socat`. The router must have the local socket `/tmp/vpner.sock` enabled.
+
+On your computer, replace `router` with your SSH host and test the connection.
+
+```sh
+vpnerctl --ssh router status
+```
+
+To make SSH the default, save these settings in `~/.vpner.cnf`. Remove the old `addr`, `unix` and `password` fields. You can keep `default-chain`.
+
+```yaml
+ssh: router
+timeout: 12s
+```
+
+If you keep the router host key in a separate file, set `ssh-known-hosts` to its path. The client never falls back to TCP when SSH fails.
+
+## Backup DNS
+
+List two HTTPS endpoints in `doh.servers` in your preferred order and set `doh.failover-only: true`. The next server receives a query only after a connection failure, timeout, invalid response or `SERVFAIL`. Responses such as `NXDOMAIN` and `REFUSED` end the lookup.
+
+Before restarting, check the configuration on the router. This command leaves the running service alone.
+
+```sh
+/opt/etc/vpner/vpnerd --check-config
+```
 
 <a name="help"></a>
 

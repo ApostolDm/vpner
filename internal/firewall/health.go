@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 )
 
 func (i *IptablesManager) RoutingIntact() bool {
-	type probe struct{ iptablesCmd, table, chain, ipsetName string }
+	type probe struct {
+		iptablesCmd, table, chain, ipsetName string
+		markIfaces                           []string
+	}
 
 	var probes []probe
 	type defaultProbe struct {
@@ -32,7 +36,11 @@ func (i *IptablesManager) RoutingIntact() bool {
 		{familyV6, i.routingV6},
 	} {
 		for ipsetName, info := range fam.routing {
-			probes = append(probes, probe{fam.f.iptablesCmd, info.Table, info.ChainName, ipsetName})
+			p := probe{iptablesCmd: fam.f.iptablesCmd, table: info.Table, chain: info.ChainName, ipsetName: ipsetName}
+			if info.VPNType != vpnkind.Xray {
+				p.markIfaces = info.Ifaces
+			}
+			probes = append(probes, p)
 		}
 		if i.tproxyEnabled {
 			for _, info := range fam.routing {
@@ -45,8 +53,27 @@ func (i *IptablesManager) RoutingIntact() bool {
 	}
 	i.mu.Unlock()
 
+	snapshots := make(map[string]string)
 	for _, p := range probes {
-		if !chainExists(p.iptablesCmd, p.table, p.chain) || !IPSetExists(p.ipsetName) {
+		if !IPSetExists(p.ipsetName) {
+			return false
+		}
+		if p.markIfaces == nil {
+			if !chainExists(p.iptablesCmd, p.table, p.chain) {
+				return false
+			}
+			continue
+		}
+		snapshot, ok := snapshots[p.iptablesCmd]
+		if !ok {
+			var err error
+			snapshot, err = markSnapshot(p.iptablesCmd)
+			if err != nil {
+				return false
+			}
+			snapshots[p.iptablesCmd] = snapshot
+		}
+		if !markChainIntact(snapshot, p.chain, p.ipsetName, p.markIfaces) {
 			return false
 		}
 	}
@@ -74,4 +101,22 @@ func routeTablePopulated(f ipFamily, tableID int) bool {
 		return false
 	}
 	return len(bytes.TrimSpace(out)) > 0
+}
+
+func markSnapshot(cmd string) (string, error) {
+	data, err := exec.Command(iptablesSaveCmd(cmd), "-t", tableMangle).Output()
+	return string(data), err
+}
+
+// A chain can still exist after the firmware has flushed its contents or
+// removed a single LAN jump. Both cases require a fresh ruleset.
+func markChainIntact(snapshot, chain, set string, ifaces []string) bool {
+	for _, iface := range ifaces {
+		jump := preroutingJumpSpec(chain, iface) + "\n"
+		rule := "-A " + chain + " -i " + iface + " -m set --match-set " + set + " dst -j MARK "
+		if strings.Count(snapshot, jump) != 1 || strings.Count(snapshot, rule) != 1 {
+			return false
+		}
+	}
+	return len(ifaces) > 0
 }

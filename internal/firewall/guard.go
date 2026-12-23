@@ -95,7 +95,19 @@ func (i *IptablesManager) setProtectedGroupsLocked(groups []RuleGroup, startup b
 		if err != nil {
 			return err
 		}
-		if err := i.EnsureMarkIPSets(name); err != nil {
+		if startup {
+			// A domain-only group may have no static entries to trigger
+			// migration. Apply changed timeout settings before serving DNS.
+			for _, fam := range i.defaultFamilies() {
+				set, family, err := ipsetNameForFamily(group.TypeName, group.ChainName, fam.f.iptablesCmd == familyV6.iptablesCmd)
+				if err != nil {
+					return err
+				}
+				if _, err := EnsureIPSet(set, family, i.entryTimeout); err != nil {
+					return err
+				}
+			}
+		} else if err := i.EnsureMarkIPSets(name); err != nil {
 			return err
 		}
 		names = append(names, name)

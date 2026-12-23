@@ -10,6 +10,7 @@ import (
 
 var (
 	cfgPath      string
+	sshHost      string
 	addr         string
 	unixPath     string
 	password     string
@@ -30,6 +31,7 @@ var (
 			}
 			opts, err := rpcclient.ResolveOptions(rpcclient.Options{
 				ConfigPath:   cfgPath,
+				SSH:          sshHost,
 				Addr:         addr,
 				Unix:         unixPath,
 				Password:     password,
@@ -48,17 +50,17 @@ var (
 )
 
 func Execute() {
-	defer func() {
-		if rt != nil {
-			rt.Close()
-		}
-	}()
-	if err := rootCmd.Execute(); err != nil {
+	err := rootCmd.Execute()
+	if rt != nil {
+		rt.Close()
+	}
+	if err != nil {
 		os.Exit(1)
 	}
 }
 
 func init() {
+	rootCmd.PersistentFlags().StringVar(&sshHost, "ssh", "", "SSH host for the router's local vpner socket")
 	rootCmd.PersistentFlags().StringVarP(&cfgPath, "config", "c", "", "path to CLI config (default ~/.vpner.cnf)")
 	rootCmd.PersistentFlags().StringVar(&addr, "addr", "", "vpnerd TCP address")
 	rootCmd.PersistentFlags().StringVar(&unixPath, "unix", "", "vpnerd unix socket")

@@ -69,28 +69,10 @@ func (i *IptablesManager) restoreForFamily(f ipFamily, routing map[string]vpnRou
 func (i *IptablesManager) restoreMarkEntry(f ipFamily, routing map[string]vpnRoutingInfo, ipsetName string, info vpnRoutingInfo) {
 	logx.Infof("restore routing: vpn=%s ipset=%s chain=%s", info.VPNType, ipsetName, info.ChainName)
 
-	if err := ensureChain(f.iptablesCmd, info.Table, info.ChainName); err != nil {
-		logx.Errorf("restore ensureChain %s: %v", info.ChainName, err)
+	newJumps, err := i.applyMarkChain(f, info.ChainName, ipsetName, info.Mark, info.Ifaces)
+	if err != nil {
+		logx.Errorf("restore mark routing: %v", err)
 		return
-	}
-	tryRun(f.iptablesCmd, "-t", info.Table, "-F", info.ChainName)
-
-	var newJumps []jumpRule
-	for _, iface := range info.Ifaces {
-		jmp, err := linkChain(f.iptablesCmd, info.Table, info.ChainName, iface)
-		if err != nil {
-			logx.Errorf("restore linkChain %s: %v", info.ChainName, err)
-			continue
-		}
-		newJumps = appendJumpRule(newJumps, jmp)
-	}
-
-	if info.Mark != 0 {
-		for _, iface := range info.Ifaces {
-			if err := i.addMarkRules(f, info.ChainName, ipsetName, info.Mark, iface, i.exceptionsFor(f)); err != nil {
-				logx.Errorf("restore addMarkRules %s: %v", info.ChainName, err)
-			}
-		}
 	}
 
 	if info.Mark != 0 && info.TableID != 0 && info.Dev != "" {

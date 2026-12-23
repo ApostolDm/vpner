@@ -32,6 +32,10 @@ func (r *Upstream) forwardQuery(parent context.Context, question *dns.Msg) (*dns
 	ctx, cancel := context.WithTimeout(parent, secs(r.config.HTTPTimeout))
 	defer cancel()
 
+	if r.config.FailoverOnly {
+		return r.forwardInOrder(ctx, question, query)
+	}
+
 	type result struct {
 		server *upstreamState
 		resp   *dns.Msg
@@ -42,14 +46,7 @@ func (r *Upstream) forwardQuery(parent context.Context, question *dns.Msg) (*dns
 	ch := make(chan result, len(servers))
 	launch := func(s *upstreamState) {
 		go func() {
-			start := time.Now()
-			resp, err := r.forwardToServer(ctx, s.server, query)
-			if err == nil && !validReply(question, resp) {
-				err = errors.New("mismatched DoH reply")
-			}
-			if !errors.Is(err, context.Canceled) {
-				r.updateServerStat(s, time.Since(start), err)
-			}
+			resp, err := r.queryServer(ctx, s, question, query)
 			ch <- result{server: s, resp: resp, err: err}
 		}()
 	}
@@ -89,6 +86,47 @@ func (r *Upstream) forwardQuery(parent context.Context, question *dns.Msg) (*dns
 		}
 	}
 	return nil, fmt.Errorf("all DoH servers failed: %s", strings.Join(errs, "; "))
+}
+
+// Keep a preferred resolver private to the first attempt. Only retry
+// transport failures, malformed responses or SERVFAIL. In particular a
+// negative answer or a policy refusal must not be retried elsewhere.
+func (r *Upstream) forwardInOrder(ctx context.Context, question *dns.Msg, query []byte) (*dns.Msg, error) {
+	deadline, _ := ctx.Deadline()
+	var errs []error
+	for index, s := range r.servers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		remaining := len(r.servers) - index
+		budget := time.Until(deadline) / time.Duration(remaining)
+		if remaining > 1 {
+			budget = min(budget, 1500*time.Millisecond)
+		}
+		attempt, cancel := context.WithTimeout(ctx, budget)
+		resp, err := r.queryServer(attempt, s, question, query)
+		cancel()
+		if err == nil {
+			return resp, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", s.displayName(), err))
+	}
+	return nil, fmt.Errorf("all DoH servers failed: %w", errors.Join(errs...))
+}
+
+func (r *Upstream) queryServer(ctx context.Context, s *upstreamState, question *dns.Msg, query []byte) (*dns.Msg, error) {
+	start := time.Now()
+	resp, err := r.forwardToServer(ctx, s.server, query)
+	if err == nil && !validReply(question, resp) {
+		err = errors.New("mismatched DoH reply")
+	}
+	if err == nil && r.config.FailoverOnly && resp.Rcode == dns.RcodeServerFailure {
+		err = errors.New("upstream SERVFAIL")
+	}
+	if !errors.Is(err, context.Canceled) {
+		r.updateServerStat(s, time.Since(start), err)
+	}
+	return resp, err
 }
 
 func (r *Upstream) Resolve(ctx context.Context, host string, ipv6 bool) ([]net.IP, error) {

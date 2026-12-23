@@ -13,6 +13,7 @@ import (
 
 type Options struct {
 	ConfigPath   string
+	SSH          string
 	Addr         string
 	Unix         string
 	Password     string
@@ -21,19 +22,23 @@ type Options struct {
 }
 
 type ResolvedOptions struct {
-	Addr         string
-	Unix         string
-	Password     string
-	Timeout      time.Duration
-	DefaultChain string
+	SSH           string
+	SSHKnownHosts string
+	Addr          string
+	Unix          string
+	Password      string
+	Timeout       time.Duration
+	DefaultChain  string
 }
 
 type fileConfig struct {
-	Addr         string `yaml:"addr"`
-	Unix         string `yaml:"unix"`
-	Password     string `yaml:"password"`
-	Timeout      string `yaml:"timeout"`
-	DefaultChain string `yaml:"default-chain"`
+	SSH           string `yaml:"ssh"`
+	SSHKnownHosts string `yaml:"ssh-known-hosts"`
+	Addr          string `yaml:"addr"`
+	Unix          string `yaml:"unix"`
+	Password      string `yaml:"password"`
+	Timeout       string `yaml:"timeout"`
+	DefaultChain  string `yaml:"default-chain"`
 }
 
 const defaultTimeout = 5 * time.Second
@@ -56,6 +61,7 @@ func ResolveOptions(opts Options) (ResolvedOptions, error) {
 	}
 
 	resolved := ResolvedOptions{
+		SSH:      opts.SSH,
 		Addr:     opts.Addr,
 		Unix:     opts.Unix,
 		Password: opts.Password,
@@ -63,6 +69,17 @@ func ResolveOptions(opts Options) (ResolvedOptions, error) {
 	timeoutValue := strings.TrimSpace(opts.Timeout)
 	defaultChain := strings.TrimSpace(opts.DefaultChain)
 
+	if opts.SSH != "" && (opts.Unix != "" || opts.Addr != "" || opts.Password != "") {
+		return ResolvedOptions{}, fmt.Errorf("--ssh cannot be combined with --addr, --unix or --password")
+	}
+	if fileCfg != nil {
+		if opts.SSH == "" && opts.Addr == "" && opts.Unix == "" {
+			resolved.SSH = fileCfg.SSH
+		}
+		if resolved.SSH != "" {
+			resolved.SSHKnownHosts = fileCfg.SSHKnownHosts
+		}
+	}
 	if resolved.Addr == "" && fileCfg != nil && fileCfg.Addr != "" {
 		resolved.Addr = fileCfg.Addr
 	}
@@ -79,10 +96,12 @@ func ResolveOptions(opts Options) (ResolvedOptions, error) {
 		defaultChain = fileCfg.DefaultChain
 	}
 
-	if resolved.Addr == "" && resolved.Unix == "" {
+	if resolved.SSH != "" {
+		resolved.Addr, resolved.Unix, resolved.Password = "", "", ""
+	} else if resolved.Addr == "" && resolved.Unix == "" {
 		resolved.Unix = "/tmp/vpner.sock"
 	}
-	if resolved.Addr == "" {
+	if resolved.SSH == "" && resolved.Addr == "" {
 		resolved.Addr = ":50051"
 	}
 

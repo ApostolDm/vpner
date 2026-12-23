@@ -9,13 +9,13 @@ import (
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 )
 
-func (i *IptablesManager) AddRules(vpnType vpnkind.Kind, ipsetName, iface, vpnIface string) error {
+func (i *IptablesManager) addMarkChains(vpnType vpnkind.Kind, ipsetName string, ifaces []string, vpnIface string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	defer i.ensureDefaultLocked()
 	defer i.updateGuardLocked()
 
-	if err := i.addRulesForFamily(familyV4, i.routingV4, vpnType, ipsetName, iface, vpnIface); err != nil {
+	if err := i.addRulesForFamily(familyV4, i.routingV4, vpnType, ipsetName, ifaces, vpnIface); err != nil {
 		return err
 	}
 	if !i.ipv6Enabled {
@@ -26,7 +26,7 @@ func (i *IptablesManager) AddRules(vpnType vpnkind.Kind, ipsetName, iface, vpnIf
 	if err != nil {
 		return err
 	}
-	return i.addRulesForFamily(familyV6, i.routingV6, vpnType, ipsetName6, iface, vpnIface)
+	return i.addRulesForFamily(familyV6, i.routingV6, vpnType, ipsetName6, ifaces, vpnIface)
 }
 
 func (i *IptablesManager) RemoveRules(ipsetName string) error {
@@ -66,8 +66,8 @@ func (i *IptablesManager) RemoveRulesV6(ipsetName string) error {
 	return i.removeRulesForFamily(familyV6, i.routingV6, ipsetName6)
 }
 
-func (i *IptablesManager) addRulesForFamily(f ipFamily, routing map[string]vpnRoutingInfo, vpnType vpnkind.Kind, ipsetName, iface, vpnIface string) error {
-	logx.Infof("add routing ipset=%s vpn=%s iface=%s", ipsetName, vpnType, iface)
+func (i *IptablesManager) addRulesForFamily(f ipFamily, routing map[string]vpnRoutingInfo, vpnType vpnkind.Kind, ipsetName string, ifaces []string, vpnIface string) error {
+	logx.Infof("add routing ipset=%s vpn=%s ifaces=%v", ipsetName, vpnType, ifaces)
 
 	if !isSupportedVPNType(vpnType) {
 		return fmt.Errorf("unsupported VPN type: %s", vpnType)
@@ -75,8 +75,10 @@ func (i *IptablesManager) addRulesForFamily(f ipFamily, routing map[string]vpnRo
 	if vpnType == vpnkind.Xray {
 		return fmt.Errorf("xray routing must use PrepareXrayChain and batch apply")
 	}
-	if err := validateIface(iface); err != nil {
-		return err
+	for _, iface := range ifaces {
+		if err := validateIface(iface); err != nil {
+			return err
+		}
 	}
 	if err := validateIface(vpnIface); err != nil {
 		return err
@@ -90,30 +92,21 @@ func (i *IptablesManager) addRulesForFamily(f ipFamily, routing map[string]vpnRo
 		if err != nil {
 			return err
 		}
-		if err := ensureChain(f.iptablesCmd, tableMangle, chainName); err != nil {
-			return err
-		}
-		jmp, err := linkChain(f.iptablesCmd, tableMangle, chainName, iface)
+		jumps, err := i.applyMarkChain(f, chainName, ipsetName, mark, ifaces)
 		if err != nil {
-
-			tryRun(f.iptablesCmd, "-t", tableMangle, "-F", chainName)
-			tryRun(f.iptablesCmd, "-t", tableMangle, "-X", chainName)
 			return err
 		}
 		tableID := mark
-
 		rollback := func(withIPRule bool) {
-			tryRun(jmp.Cmd, jmp.deleteArgs()...)
+			for _, jmp := range jumps {
+				tryRun(jmp.Cmd, jmp.deleteArgs()...)
+			}
 			tryRun(f.iptablesCmd, "-t", tableMangle, "-F", chainName)
 			tryRun(f.iptablesCmd, "-t", tableMangle, "-X", chainName)
 			if withIPRule {
 				tryRun("ip", append(f.ipFlags, "rule", "del", "fwmark", fmt.Sprintf("%d", mark), "table", fmt.Sprintf("%d", tableID))...)
 				tryRun("ip", append(f.ipFlags, "route", "flush", "table", fmt.Sprintf("%d", tableID))...)
 			}
-		}
-		if err := i.addMarkRules(f, chainName, ipsetName, mark, iface, i.exceptionsFor(f)); err != nil {
-			rollback(false)
-			return err
 		}
 		if !ipRuleExists(f, fmt.Sprintf("%d", mark), fmt.Sprintf("%d", tableID)) {
 			if err := addIPRule(f, mark, tableID); err != nil && !isExistsError(err) {
@@ -132,8 +125,8 @@ func (i *IptablesManager) addRulesForFamily(f ipFamily, routing map[string]vpnRo
 			Dev:       vpnIface,
 			ChainName: chainName,
 			Table:     tableMangle,
-			Ifaces:    []string{iface},
-			JumpRules: []jumpRule{jmp},
+			Ifaces:    ifaces,
+			JumpRules: jumps,
 		}
 		return nil
 	default:
@@ -409,31 +402,52 @@ func (i *IptablesManager) connmarkSupported(f ipFamily) bool {
 	return supported
 }
 
-func (i *IptablesManager) addMarkRules(f ipFamily, chainName, ipsetName string, mark int, iface string, exceptions []string) error {
-	if !i.connmarkSupported(f) {
-		return commitMarkRules(f, chainName, ipsetName, mark, iface, false, exceptions)
+// A Keenetic ruleset reload can delete a chain between separate iptables
+// commands. Commit its definition, LAN jumps and marks together. On a race,
+// take a fresh snapshot and retry the whole transaction.
+func (i *IptablesManager) applyMarkChain(f ipFamily, chain, set string, mark int, ifaces []string) ([]jumpRule, error) {
+	connmark := i.connmarkSupported(f)
+	jumps := make([]jumpRule, 0, len(ifaces))
+	for _, iface := range ifaces {
+		jumps = appendJumpRule(jumps, newJumpRule(f.iptablesCmd, tableMangle, chain, iface))
 	}
-
 	var err error
-	delay := 100 * time.Millisecond
 	for attempt := 0; attempt < runRetryAttempts; attempt++ {
-		if err = commitMarkRules(f, chainName, ipsetName, mark, iface, true, exceptions); err == nil {
-			return nil
+		if attempt != 0 {
+			time.Sleep(time.Duration(attempt) * 150 * time.Millisecond)
 		}
-		if attempt < runRetryAttempts-1 {
-			time.Sleep(delay)
-			delay *= 3
+		counts := chainRuleCounts(f.iptablesCmd, tableMangle, chainPrerouting)
+		if counts == nil {
+			err = errors.New("cannot read PREROUTING")
+			continue
 		}
+		b := newBatch(f.iptablesCmd, tableMangle)
+		b.Add(":" + chain + " - [0:0]")
+		for _, iface := range ifaces {
+			jump := preroutingJumpSpec(chain, iface)
+			if counts[jump] == 0 {
+				b.Add(jump)
+			}
+			for n := counts[jump]; n > 1; n-- {
+				b.Add("-D" + jump[2:])
+			}
+			appendMarkRules(b, chain, set, mark, iface, connmark, i.exceptionsFor(f))
+		}
+		if err = b.Commit(); err != nil {
+			continue
+		}
+		snapshot, readErr := markSnapshot(f.iptablesCmd)
+		if readErr == nil && markChainIntact(snapshot, chain, set, ifaces) {
+			return jumps, nil
+		}
+		err = fmt.Errorf("incomplete %s after firewall reload", chain)
 	}
-	logx.Errorf("CONNMARK rules failed for %s after %d attempts: %v", chainName, runRetryAttempts, err)
-	return err
+	return nil, fmt.Errorf("apply %s: %w", chain, err)
 }
 
 const vpnerMarkMask = "0x1fff"
 
-func commitMarkRules(f ipFamily, chainName, ipsetName string, mark int, iface string, withConnmark bool, exceptions []string) error {
-	b := newBatch(f.iptablesCmd, tableMangle)
-
+func appendMarkRules(b *iptablesBatch, chainName, ipsetName string, mark int, iface string, withConnmark bool, exceptions []string) {
 	if withConnmark {
 		b.Add(fmt.Sprintf("-A %s -i %s -j CONNMARK --restore-mark --nfmask %s --ctmask %s",
 			chainName, iface, vpnerMarkMask, vpnerMarkMask))
@@ -450,7 +464,6 @@ func commitMarkRules(f ipFamily, chainName, ipsetName string, mark int, iface st
 			chainName, iface, mark, vpnerMarkMask, vpnerMarkMask))
 	}
 
-	return b.Commit()
 }
 
 func addIPRule(f ipFamily, mark, tableID int) error {

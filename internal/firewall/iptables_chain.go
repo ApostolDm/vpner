@@ -7,24 +7,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
-
-	"github.com/ApostolDmitry/vpner/internal/logx"
 )
-
-func ensureChain(iptablesCmd, table, chain string) error {
-	logx.Infof("ensure chain %s (table=%s)", chain, table)
-
-	err := run(iptablesCmd, "-t", table, "-N", chain)
-	if err != nil {
-		if strings.Contains(err.Error(), "exists") || strings.Contains(err.Error(), "File exists") {
-			logx.Debugf("chain %s already exists", chain)
-			return nil
-		}
-		return err
-	}
-
-	return nil
-}
 
 func preroutingJumpSpec(chain, iface string) string {
 	return fmt.Sprintf("-A %s -i %s -j %s", chainPrerouting, iface, chain)
@@ -42,31 +25,6 @@ func addJumpRuleIfMissing(b *iptablesBatch, existing map[string]bool, chainName,
 	if !existing[jump] {
 		b.Add(jump)
 	}
-}
-
-func linkChain(iptablesCmd, table, chain, iface string) (jumpRule, error) {
-	logx.Infof(
-		"link PREROUTING -> %s (table=%s iface=%s)",
-		chain,
-		table,
-		iface,
-	)
-
-	jmp := newJumpRule(iptablesCmd, table, chain, iface)
-	needle := preroutingJumpSpec(chain, iface)
-	if listPreroutingRules(iptablesCmd, table)[needle] {
-		logx.Debugf("PREROUTING jump already exists: %s -i %s -j %s", table, iface, chain)
-		return jmp, nil
-	}
-
-	if err := run(iptablesCmd, jmp.Args...); err != nil {
-		if strings.Contains(err.Error(), "exists") {
-			return jmp, nil
-		}
-		return jmp, err
-	}
-
-	return jmp, nil
 }
 
 func checksumIPSetName(ipsetName string) uint32 {

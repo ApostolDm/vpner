@@ -142,7 +142,11 @@ func (r *Runtime) runWatchdog(ctx context.Context) {
 		interval = time.Duration(n) * time.Second
 	}
 
-	ticker := time.NewTicker(interval)
+	// Keenetic can still be bringing up its interface API or rebuilding the
+	// firewall when Entware starts. Check early instead of waiting two full
+	// watchdog periods for the first repair.
+	warmup := 3
+	ticker := time.NewTicker(min(3*time.Second, interval))
 	defer ticker.Stop()
 
 	mark, xray := newBackoff(), newBackoff()
@@ -151,17 +155,24 @@ func (r *Runtime) runWatchdog(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			early := warmup > 0
+			if early {
+				warmup--
+				if warmup == 0 {
+					ticker.Reset(interval)
+				}
+			}
 			r.serverImpl.RefreshDefaultRoute()
 			if r.serverImpl.MarkRoutingHealthy() {
 				mark.reset()
-			} else if mark.due() {
+			} else if early || mark.due() {
 				logx.Warnf("routing watchdog: interface VPN routing incomplete; restoring")
 				r.serverImpl.RestoreMarkRouting("")
 			}
 
 			if r.serverImpl.RoutingHealthy() {
 				xray.reset()
-			} else if xray.due() {
+			} else if early || xray.due() {
 				logx.Warnf("routing watchdog: managed routing missing from kernel; reconciling")
 				r.serverImpl.ReconcileRouting()
 			}

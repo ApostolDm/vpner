@@ -7,6 +7,8 @@ dnsServer:
   custom-resolve-timeout: 3
 
 doh:
+  # Try the servers in order. Only contact the backup on failure or timeout.
+  failover-only: true
   servers:
     - "https://dns.google/dns-query"
     - "https://cloudflare-dns.com/dns-query"
