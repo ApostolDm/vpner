@@ -13,6 +13,7 @@ const (
 	FamilyIPv6  = "ipv6"
 	TableNat    = "nat"
 	TableMangle = "mangle"
+	TableFilter = "filter"
 	EventUp     = "up"
 	EventDown   = "down"
 )
@@ -44,6 +45,8 @@ func NormalizeTable(value string) (string, error) {
 		return "", nil
 	case "nat":
 		return TableNat, nil
+	case "filter":
+		return TableFilter, nil
 	case "mangle":
 		return TableMangle, nil
 	default:

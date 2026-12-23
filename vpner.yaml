@@ -16,9 +16,11 @@ doh:
   cache-ttl: 300
 
 grpc:
+  # Prefer the local UNIX socket. Set a unique password and use a trusted
+  # tunnel before enabling TCP management.
   tcp:
-    enabled: true
-    address: ":50051"
+    enabled: false
+    address: "127.0.0.1:50051"
     auth: true
 
   unix:
@@ -26,7 +28,7 @@ grpc:
     path: "/tmp/vpner.sock"
 
   auth:
-    password: "secret123"
+    password: ""
 
 unblock-rules-path: "/opt/etc/vpner/vpner_unblock.yaml"
 
@@ -42,13 +44,15 @@ runtime:
 network:
   lan-interfaces:
     - "br0"
+  kill-switch: true
+  exclude: []
   enable-ipv6: false
   enable-tproxy: false
   ipset-debug: false
   # Legacy mode (ipset-entry-timeout: -1) only: drop an IP after this many
   # consecutive DNS answers for the same domain that no longer contain it.
   # 0 = drop on the first mismatch, -1 = never delete (sets only grow).
-  ipset-stale-queries: 100
+  # ipset-stale-queries: 100
   # Kernel timeout (seconds) for DNS-resolved ipset entries. Every DNS answer
   # refreshes the timer, so IPs in active use never expire while rotated-out
   # ones age out automatically. 0 = default (3600), minimum 60,

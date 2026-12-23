@@ -59,8 +59,13 @@ func TestDescribeLink(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 	long := "vmess://" + strings.Repeat("a", 100)
-	if got := describeLink(long); !strings.HasSuffix(got, "…") || len([]rune(got)) != 49 {
-		t.Fatalf("got %q", got)
+	for _, raw := range []string{long, "ss://secret", "trojan://secret@%bad:xyz", "vless://secret@host:443?token=secret"} {
+		if got := describeLink(raw); strings.Contains(got, "secret") || strings.Contains(got, "aaaa") {
+			t.Fatalf("credential leaked in %q", got)
+		}
+	}
+	if _, err := fetchSubscription("https://example.com:bad/sub/token", false); err == nil || strings.Contains(err.Error(), "token") {
+		t.Fatalf("subscription URL in error: %v", err)
 	}
 	if !isHTTPURL("https://panel.example.com/sub/abc") || isHTTPURL("vless://x@y:1") || isHTTPURL("https://a\nvless://b") {
 		t.Fatal("isHTTPURL misclassified")

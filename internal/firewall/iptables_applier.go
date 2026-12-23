@@ -9,12 +9,13 @@ import (
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 )
 
-func (i *IptablesManager) AddRules(vpnType vpnkind.Kind, ipsetName string, param int, iface, vpnIface string) error {
+func (i *IptablesManager) AddRules(vpnType vpnkind.Kind, ipsetName, iface, vpnIface string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	defer i.ensureDefaultLocked()
+	defer i.updateGuardLocked()
 
-	if err := i.addRulesForFamily(familyV4, i.routingV4, vpnType, ipsetName, param, iface, vpnIface); err != nil {
+	if err := i.addRulesForFamily(familyV4, i.routingV4, vpnType, ipsetName, iface, vpnIface); err != nil {
 		return err
 	}
 	if !i.ipv6Enabled {
@@ -25,13 +26,14 @@ func (i *IptablesManager) AddRules(vpnType vpnkind.Kind, ipsetName string, param
 	if err != nil {
 		return err
 	}
-	return i.addRulesForFamily(familyV6, i.routingV6, vpnType, ipsetName6, param, iface, vpnIface)
+	return i.addRulesForFamily(familyV6, i.routingV6, vpnType, ipsetName6, iface, vpnIface)
 }
 
 func (i *IptablesManager) RemoveRules(ipsetName string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	defer i.ensureDefaultLocked()
+	defer i.updateGuardLocked()
 
 	v4Err := i.removeRulesForFamily(familyV4, i.routingV4, ipsetName)
 	if !i.ipv6Enabled {
@@ -64,7 +66,7 @@ func (i *IptablesManager) RemoveRulesV6(ipsetName string) error {
 	return i.removeRulesForFamily(familyV6, i.routingV6, ipsetName6)
 }
 
-func (i *IptablesManager) addRulesForFamily(f ipFamily, routing map[string]vpnRoutingInfo, vpnType vpnkind.Kind, ipsetName string, param int, iface, vpnIface string) error {
+func (i *IptablesManager) addRulesForFamily(f ipFamily, routing map[string]vpnRoutingInfo, vpnType vpnkind.Kind, ipsetName, iface, vpnIface string) error {
 	logx.Infof("add routing ipset=%s vpn=%s iface=%s", ipsetName, vpnType, iface)
 
 	if !isSupportedVPNType(vpnType) {
@@ -244,9 +246,6 @@ func (i *IptablesManager) buildTProxyBatch(f ipFamily, routing map[string]vpnRou
 
 	existing := listPreroutingRules(f.iptablesCmd, tableMangle)
 
-	tryRun(f.iptablesCmd, "-t", tableMangle, "-F", chainDivert)
-	flushXrayChains(f.iptablesCmd, tableMangle, specs)
-
 	b := newBatch(f.iptablesCmd, tableMangle)
 
 	b.Add(fmt.Sprintf(":%s - [0:0]", chainDivert))
@@ -297,12 +296,11 @@ func uniqueSpecIfaces(specs []ChainSpec) []string {
 func (i *IptablesManager) buildRedirectBatch(f ipFamily, routing map[string]vpnRoutingInfo, specs []ChainSpec) error {
 	existing := listPreroutingRules(f.iptablesCmd, tableNat)
 
-	flushXrayChains(f.iptablesCmd, tableNat, specs)
-
 	b := newBatch(f.iptablesCmd, tableNat)
 
 	buildXrayChains(b, existing, specs, nil,
 		func(batch *iptablesBatch, chainName string, spec ChainSpec, iface string) {
+			addReturnCIDRs(batch, chainName, iface, i.exceptionsFor(f))
 			batch.Add(redirectRuleSpec(chainName, iface, spec.IPSetName, spec.Port))
 		},
 	)
@@ -312,12 +310,6 @@ func (i *IptablesManager) buildRedirectBatch(f ipFamily, routing map[string]vpnR
 	}
 	updateRoutingMap(routing, specs, tableNat, f.iptablesCmd)
 	return nil
-}
-
-func flushXrayChains(iptablesCmd, table string, specs []ChainSpec) {
-	for _, spec := range specs {
-		tryRun(iptablesCmd, "-t", table, "-F", buildChainName(spec.IPSetName))
-	}
 }
 
 func buildXrayChains(b *iptablesBatch, existing map[string]bool, specs []ChainSpec, initChain xrayChainInit, addIfaceRules xrayChainIfaceRules) {
@@ -450,12 +442,8 @@ func commitMarkRules(f ipFamily, chainName, ipsetName string, mark int, iface st
 
 	addReturnCIDRs(b, chainName, iface, exceptions)
 
-	for _, proto := range []string{"tcp", "udp"} {
-		b.Add(fmt.Sprintf(
-			"-A %s -i %s -p %s -m set --match-set %s dst -j MARK --set-mark %d",
-			chainName, iface, proto, ipsetName, mark,
-		))
-	}
+	b.Add(fmt.Sprintf("-A %s -i %s -m set --match-set %s dst -j MARK --set-mark %d",
+		chainName, iface, ipsetName, mark))
 
 	if withConnmark {
 		b.Add(fmt.Sprintf("-A %s -i %s -m mark --mark %d -j CONNMARK --save-mark --nfmask %s --ctmask %s",

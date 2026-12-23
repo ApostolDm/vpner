@@ -10,8 +10,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/ApostolDmitry/vpner/internal/buildinfo"
 )
 
 const subMaxBody = 4 << 20
@@ -79,11 +77,14 @@ func fetchSubscription(rawURL string, insecure bool) (string, error) {
 	}
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("invalid subscription URL")
 	}
-	req.Header.Set("User-Agent", "vpnerctl/"+buildinfo.Version)
+	req.Header.Set("User-Agent", "vpnerctl")
 	resp, err := client.Do(req)
 	if err != nil {
+		if u, ok := err.(*url.Error); ok {
+			err = u.Err // The URL path often contains a bearer token.
+		}
 		return "", fmt.Errorf("fetch subscription: %w", err)
 	}
 	defer resp.Body.Close()
@@ -125,12 +126,23 @@ func splitLinks(text string) []string {
 }
 
 func describeLink(link string) string {
-	desc := link
-	if u, err := url.Parse(link); err == nil && u.Host != "" && u.Scheme != "vmess" {
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme == "" {
+		return "[invalid link]"
+	}
+	// In VMess and legacy Shadowsocks the entire authority can be an
+	// encoded credential. Do not print raw or partially parsed links.
+	desc := u.Scheme + "://…"
+	if u.User != nil && u.Host != "" && u.Scheme != "vmess" {
 		desc = u.Scheme + "://" + u.Host
-		if u.Fragment != "" {
-			desc += "  #" + u.Fragment
-		}
+	}
+	if u.Fragment != "" {
+		desc += "  #" + strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 {
+				return -1
+			}
+			return r
+		}, u.Fragment)
 	}
 	if r := []rune(desc); len(r) > 48 {
 		return string(r[:48]) + "…"

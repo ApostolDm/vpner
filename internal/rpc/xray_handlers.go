@@ -91,8 +91,21 @@ func (s *VpnerServer) HookRestore(ctx context.Context, _ *grpcpb.Empty) (*grpcpb
 		return successGeneric("Interface event handled"), nil
 	}
 
+	if scope.Table == hookscope.TableFilter || scope.Table == "" {
+		if err := s.iptables.RefreshGuard(); err != nil {
+			return errorGeneric(err.Error()), nil
+		}
+		if scope.Table == hookscope.TableFilter {
+			return successGeneric("Forwarding policy checked"), nil
+		}
+	}
+
 	restoreV4 := scope.RestoreIPv4()
 	restoreV6 := scope.RestoreIPv6()
+	var setErr error
+	if scope.Table == "" || (scope.Table == hookscope.TableMangle && (restoreV4 || s.iptables.IPv6Enabled())) {
+		_, setErr = s.unblock.ResyncStaticEntries()
+	}
 
 	if scope.Table != "" {
 		s.iptables.ResetAfterFlush(scope.Table, restoreV4, restoreV6)
@@ -104,6 +117,9 @@ func (s *VpnerServer) HookRestore(ctx context.Context, _ *grpcpb.Empty) (*grpcpb
 
 	s.RestoreMarkRouting(scope.Table)
 	s.RestoreXrayRouting(restoreV4, restoreV6, scope.Table)
+	if setErr != nil {
+		return errorGeneric(fmt.Sprintf("Failed to restore static ipsets: %v", setErr)), nil
+	}
 	return successGeneric("Routing restore triggered"), nil
 }
 

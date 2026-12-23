@@ -36,6 +36,9 @@ func (s *VpnerServer) UnblockAdd(ctx context.Context, req *grpcpb.UnblockAddRequ
 		return errorGeneric(fmt.Sprintf("Failed to add rule: %v", err)), nil
 	}
 	if err := s.applyMarkRouting(vpnType, req.ChainName); err != nil {
+		if s.iptables.KillSwitchEnabled() {
+			return successGeneric(fmt.Sprintf("Rule saved with kill switch, routing pending: %v", err)), nil
+		}
 		if _, _, delErr := s.unblock.DeleteRuleByPattern(req.Domain); delErr != nil {
 			return errorGeneric(fmt.Sprintf("Rule added, but failed to configure routing: %v (rollback failed: %v)", err, delErr)), nil
 		}

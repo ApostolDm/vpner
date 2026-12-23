@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"os/exec"
+
+	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 )
 
 func (i *IptablesManager) RoutingIntact() bool {
@@ -32,8 +34,13 @@ func (i *IptablesManager) RoutingIntact() bool {
 		for ipsetName, info := range fam.routing {
 			probes = append(probes, probe{fam.f.iptablesCmd, info.Table, info.ChainName, ipsetName})
 		}
-		if i.tproxyEnabled && len(fam.routing) > 0 {
-			tproxyFamilies = append(tproxyFamilies, fam.f)
+		if i.tproxyEnabled {
+			for _, info := range fam.routing {
+				if info.VPNType == vpnkind.Xray {
+					tproxyFamilies = append(tproxyFamilies, fam.f)
+					break
+				}
+			}
 		}
 	}
 	i.mu.Unlock()
@@ -64,7 +71,7 @@ func routeTablePopulated(f ipFamily, tableID int) bool {
 	args := append(f.ipFlags, "route", "show", "table", fmt.Sprintf("%d", tableID))
 	out, err := exec.Command("ip", args...).Output()
 	if err != nil {
-		return true
+		return false
 	}
 	return len(bytes.TrimSpace(out)) > 0
 }

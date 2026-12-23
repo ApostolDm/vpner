@@ -7,6 +7,9 @@ import (
 )
 
 func ManagedIpsetCounts() (v4, v6 int64) {
+	if initCheck() != nil {
+		return 0, 0
+	}
 	out, err := exec.Command(ipsetPath, "list", "-n").CombinedOutput()
 	if err != nil {
 		return 0, 0

@@ -156,3 +156,37 @@ func TestNormalizeInterfaces(t *testing.T) {
 		t.Fatalf("unexpected fallback interfaces: %#v", fallback)
 	}
 }
+
+func TestKillSwitchAndExclude(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	load := func(exclude string) (*FullConfig, error) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("network:\n  kill-switch: true\n  clamp-dns-ttl: -1\n  exclude: ["+exclude+"]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadFullConfig(path)
+	}
+	cfg, err := load("'CP.Demo.test.', '*.DEMO.EXAMPLE'")
+	if err != nil || !cfg.Network.KillSwitch || cfg.Network.Exclude[0] != "cp.demo.test" || cfg.Network.Exclude[1] != "*.demo.example" || cfg.Network.ClampDNSTTL != 3300 {
+		t.Fatalf("unexpected settings %v %v", cfg, err)
+	}
+	for _, bad := range []string{"'*'", "'**'", "'a.*.com'", "'192.0.2.0/24'", "'203.0.113.1'", "'https://host'", "''"} {
+		if _, err := load(bad); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestShippedConfig(t *testing.T) {
+	path := filepath.Join("..", "..", "vpner.yaml")
+	if err := CheckKnownFields(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFullConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Network.KillSwitch || len(cfg.Network.Exclude) != 0 || cfg.GRPC.TCP.Enabled || !cfg.GRPC.Unix.Enabled {
+		t.Fatal("unsafe installation defaults")
+	}
+}

@@ -8,21 +8,28 @@ import (
 
 	"github.com/ApostolDmitry/vpner/internal/conf"
 	"github.com/ApostolDmitry/vpner/internal/logx"
+	"github.com/miekg/dns"
 )
 
 type Service struct {
-	mu       sync.Mutex
-	cfg      conf.ServerConfig
-	syncer   IPSyncer
-	upstream *Upstream
-	server   *Server
-	cancel   context.CancelFunc
-	done     chan struct{}
-	running  bool
+	customRules []compiledResolverRule
+	mu          sync.Mutex
+	cfg         conf.ServerConfig
+	syncer      IPSyncer
+	upstream    *Upstream
+	server      *Server
+	cancel      context.CancelFunc
+	done        chan struct{}
+	running     bool
 }
 
 func NewService(cfg conf.ServerConfig, syncer IPSyncer, upstream *Upstream) *Service {
-	return &Service{cfg: cfg, syncer: syncer, upstream: upstream}
+	return &Service{cfg: cfg, syncer: syncer, upstream: upstream, customRules: compileResolvers(cfg.CustomResolve)}
+}
+
+// Skip private and custom names in the public DoH pre-warm job.
+func (d *Service) CanPreload(host string) bool {
+	return !localOnly(host, dns.TypeA) && matchCustomResolver(d.customRules, host) == ""
 }
 
 func (d *Service) Start() error {
@@ -36,7 +43,7 @@ func (d *Service) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
 	d.done = make(chan struct{})
-	d.server = NewServer(d.cfg, d.syncer, d.upstream)
+	d.server = newServer(d.cfg, d.syncer, d.upstream, d.customRules)
 
 	started := make(chan struct{})
 	errCh := make(chan error, 1)
@@ -48,9 +55,11 @@ func (d *Service) Start() error {
 		}
 	})
 
+	server, done := d.server, d.done
 	go func() {
-		defer close(d.done)
-		if err := d.server.Run(ctx); err != nil {
+		defer close(done)
+		defer cancel()
+		if err := server.Run(ctx); err != nil {
 			logx.Errorf("DNS server exited: %v", err)
 			select {
 			case errCh <- err:
@@ -58,7 +67,9 @@ func (d *Service) Start() error {
 			}
 		}
 		d.mu.Lock()
-		d.running = false
+		if d.server == server {
+			d.running = false
+		}
 		d.mu.Unlock()
 	}()
 

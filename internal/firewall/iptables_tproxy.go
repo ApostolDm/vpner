@@ -194,13 +194,9 @@ func ipRuleExists(f ipFamily, fwmark, table string) bool {
 		return false
 	}
 
-	var fwmarkInt int
-	fmt.Sscanf(fwmark, "%d", &fwmarkInt)
-	fwmarkHex := fmt.Sprintf("0x%x", fwmarkInt)
-
 	for _, line := range strings.Split(string(out), "\n") {
-		hasMark := strings.Contains(line, "fwmark "+fwmark) || strings.Contains(line, "fwmark "+fwmarkHex)
-		if hasMark && strings.Contains(line, "lookup "+table) {
+		mark, id, ok := parseFwmarkRule(line)
+		if ok && strconv.Itoa(mark) == fwmark && strconv.Itoa(id) == table {
 			return true
 		}
 	}
@@ -209,10 +205,7 @@ func ipRuleExists(f ipFamily, fwmark, table string) bool {
 
 func (i *IptablesManager) cleanupTProxyIPRule(f ipFamily) {
 	tbl := fmt.Sprintf("%d", tproxyTableID)
-	delArgs := append(f.ipFlags, "rule", "del", "fwmark", tproxyMark, "lookup", tbl)
-	for ipRuleExists(f, tproxyMark, tbl) {
-		tryRun("ip", delArgs...)
-	}
+	deleteIPRule(f, tproxyTableID, tproxyTableID)
 	flushArgs := append(f.ipFlags, "route", "flush", "table", tbl)
 	tryRun("ip", flushArgs...)
 }

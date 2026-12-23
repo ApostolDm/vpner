@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"runtime/debug"
 	"sync"
 	"time"
 
@@ -183,7 +182,6 @@ func (r *Runtime) runKeepalive(ctx context.Context) {
 			if !r.keepalive.SweepOnce() {
 				return
 			}
-			debug.FreeOSMemory()
 		}
 	}
 }

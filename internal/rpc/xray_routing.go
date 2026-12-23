@@ -40,6 +40,9 @@ func (s *VpnerServer) RoutingHealthy() bool {
 }
 
 func (s *VpnerServer) ReconcileRouting() {
+	if _, err := s.unblock.ResyncStaticEntries(); err != nil {
+		logx.Errorf("restore static ipsets: %v", err)
+	}
 	s.iptables.ResetAfterFlush("", true, true)
 	s.RestoreMarkRouting("")
 	s.RestoreXrayRouting(true, true, "")

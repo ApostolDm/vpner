@@ -98,7 +98,7 @@ func (s *VpnerServer) resyncRules(ctx context.Context) syncReport {
 		defer wg.Done()
 		defer logx.Recover("resync worker")
 		for host := range jobs {
-			ips, err := s.upstream.Resolve(ctx, host)
+			ips, err := s.upstream.Resolve(ctx, host, s.iptables.IPv6Enabled())
 			if err != nil {
 				mu.Lock()
 				rep.failures++
@@ -155,7 +155,7 @@ func (s *VpnerServer) resolvableHosts() []string {
 	for _, group := range s.unblock.Groups() {
 		for _, pattern := range group.Rules {
 			host := resolvableHost(pattern)
-			if host == "" {
+			if host == "" || !s.dns.CanPreload(host) {
 				continue
 			}
 			if _, ok := seen[host]; ok {

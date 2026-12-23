@@ -146,7 +146,7 @@ func (r *Upstream) queryBootstrap(resolver, host string) ([]net.IP, time.Duratio
 		return ips, ttl, nil
 	}
 	if a.err != nil && aaaa.err != nil {
-		return nil, 0, fmt.Errorf("A failed: %v; AAAA failed: %v", a.err, aaaa.err)
+		return nil, 0, fmt.Errorf("bootstrap A failed: %v; AAAA failed: %v", a.err, aaaa.err)
 	}
 	return nil, 0, errors.New("no A/AAAA records")
 }

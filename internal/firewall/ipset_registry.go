@@ -7,8 +7,9 @@ import (
 )
 
 type refreshRecord struct {
-	ips string
-	at  time.Time
+	reconciled bool
+	ips        string
+	at         time.Time
 }
 
 const refreshSeenMax = 2048
@@ -90,6 +91,7 @@ func (r *IPSetRegistry) EnsureKernelFamily(name, family string) (*IPSet, error) 
 	r.mu.Lock()
 	delete(r.sets, name)
 	r.mu.Unlock()
+	r.ClearRefreshByPrefix(refreshKey(name, ""))
 	return r.ObtainOrCreateFamily(name, family)
 }
 
@@ -110,24 +112,42 @@ func (r *IPSetRegistry) ResetLegacySweep(name string) {
 }
 
 func (r *IPSetRegistry) RecentlyRefreshed(key, fingerprint string, window time.Duration) bool {
+	recent, _ := r.refreshStatus(key, fingerprint, window)
+	return recent
+}
+
+func (r *IPSetRegistry) refreshStatus(key, fingerprint string, window time.Duration) (recent, clean bool) {
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
 	rec, ok := r.refreshSeen[key]
-	return ok && rec.ips == fingerprint && time.Since(rec.at) < window
+	return ok && rec.ips == fingerprint && time.Since(rec.at) < window, rec.reconciled
+}
+
+func (r *IPSetRegistry) markReconciled(key, fingerprint string) {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	if rec, ok := r.refreshSeen[key]; ok && rec.ips == fingerprint {
+		rec.reconciled = true
+		r.refreshSeen[key] = rec
+	}
 }
 
 func (r *IPSetRegistry) MarkRefreshed(key, fingerprint string, window time.Duration) {
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
-	if len(r.refreshSeen) >= refreshSeenMax {
+	if _, exists := r.refreshSeen[key]; !exists && len(r.refreshSeen) >= refreshSeenMax {
+		// Prefer an expired entry from a small sample. Evict one record
+		// rather than forcing every active domain to reprogram the kernel.
+		var victim string
+		sampled := 0
 		for k, rec := range r.refreshSeen {
-			if time.Since(rec.at) >= window {
-				delete(r.refreshSeen, k)
+			victim = k
+			sampled++
+			if sampled == 8 || time.Since(rec.at) >= window {
+				break
 			}
 		}
-		if len(r.refreshSeen) >= refreshSeenMax {
-			r.refreshSeen = make(map[string]refreshRecord)
-		}
+		delete(r.refreshSeen, victim)
 	}
 	r.refreshSeen[key] = refreshRecord{ips: fingerprint, at: time.Now()}
 }
@@ -136,6 +156,12 @@ func (r *IPSetRegistry) ClearRefreshKey(key string) {
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
 	delete(r.refreshSeen, key)
+}
+
+func (r *IPSetRegistry) resetRefresh() {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	clear(r.refreshSeen)
 }
 
 func (r *IPSetRegistry) ClearRefreshByPrefix(prefix string) {
@@ -190,14 +216,12 @@ func (r *IPSetRegistry) LockSet(name string) func() {
 	return lock.Unlock
 }
 
-func (r *IPSetRegistry) ClearStaleCountsForRule(ipsetName, pattern string) {
-	prefix := buildStaleKey(ipsetName, ruleCommentPrefix(pattern))
-
+func (r *IPSetRegistry) clearStaleByPrefix(prefix string) {
 	r.staleMu.Lock()
 	defer r.staleMu.Unlock()
 
 	for key := range r.staleCounts {
-		if hasKeyPrefix(key, prefix) {
+		if strings.HasPrefix(key, prefix) {
 			delete(r.staleCounts, key)
 		}
 	}
@@ -211,35 +235,21 @@ func (r *IPSetRegistry) CollectStaleEntries(key string, existing []string, resol
 	r.staleMu.Lock()
 	defer r.staleMu.Unlock()
 
-	counts, ok := r.staleCounts[key]
-	if !ok {
-		counts = make(map[string]int)
-		r.staleCounts[key] = counts
-	}
-
-	existingSet := make(map[string]struct{}, len(existing))
+	previous := r.staleCounts[key]
+	var counts map[string]int
 	var stale []staleEntry
-
 	for _, entry := range existing {
-		existingSet[entry] = struct{}{}
 		if _, ok := resolved[entry]; ok {
-			counts[entry] = 0
 			continue
 		}
-		counts[entry]++
+		if counts == nil {
+			counts = make(map[string]int)
+			r.staleCounts[key] = counts
+		}
+		counts[entry] = previous[entry] + 1
 		if counts[entry] >= threshold {
 			stale = append(stale, staleEntry{entry: entry, misses: counts[entry]})
 		}
-	}
-
-	for ip := range counts {
-		if _, ok := existingSet[ip]; ok {
-			continue
-		}
-		if _, ok := resolved[ip]; ok {
-			continue
-		}
-		delete(counts, ip)
 	}
 
 	if len(counts) == 0 {
@@ -267,8 +277,4 @@ func (r *IPSetRegistry) ConfirmStaleDeleted(key string, entries []string) {
 	if len(counts) == 0 {
 		delete(r.staleCounts, key)
 	}
-}
-
-func hasKeyPrefix(key, prefix string) bool {
-	return len(key) >= len(prefix) && key[:len(prefix)] == prefix
 }

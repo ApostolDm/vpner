@@ -71,7 +71,7 @@ func (s *VpnerServer) logMarkSyncError(group firewall.RuleGroup, err error) {
 		return
 	}
 	if s.isDefaultRoute(group.TypeName, group.ChainName) {
-		logx.Warnf("default route via %s inactive: interface down, LAN traffic is using the WAN", group.ChainName)
+		logx.Warnf("default route via %s inactive: interface down, %s", group.ChainName, s.fallbackStatus())
 		return
 	}
 	logx.Debugf("skip %s routing for %s: %v", group.TypeName, group.ChainName, err)

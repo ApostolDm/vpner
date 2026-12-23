@@ -37,6 +37,7 @@ INIT="__INSTALL_PREFIX__/etc/init.d/__INIT_NAME__"
 mkdir -p "$VP_ROOT" "__INSTALL_PREFIX__/var/run"
 if [ ! -f "$CONF" ] && [ -f "$EXAMPLE" ]; then
   cp "$EXAMPLE" "$CONF"
+  chmod 600 "$CONF"
 fi
 
 if [ -d "$VP_ROOT/bins" ]; then
@@ -116,7 +117,7 @@ render_ndm_hook() {
   cat <<'HOOK'
 #!/bin/sh
 case "${table}" in
-  nat|mangle)
+  nat|mangle|filter)
     case "${type}" in
       iptables)
         __INSTALL_PREFIX__/etc/vpner/vpnerhookcli --unix /tmp/vpner.sock --family ipv4 --table "${table}" >/dev/null 2>&1 &

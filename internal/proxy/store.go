@@ -32,12 +32,22 @@ func (s *store) configPath(name string) string { return filepath.Join(s.dir, nam
 func (s *store) metaPath(name string) string   { return filepath.Join(s.dir, name+metaExt) }
 func (s *store) legacyPath(name string) string { return filepath.Join(s.dir, name+legacyExt) }
 
+func validChainName(name string) bool {
+	return name != "" && name != "." && name != ".." && filepath.Base(name) == name
+}
+
 func (s *store) exists(name string) bool {
+	if !validChainName(name) {
+		return false
+	}
 	_, err := os.Stat(s.metaPath(name))
 	return err == nil
 }
 
 func (s *store) readMeta(name string) (*chainMeta, error) {
+	if !validChainName(name) {
+		return nil, os.ErrInvalid
+	}
 	data, err := os.ReadFile(s.metaPath(name))
 	if err != nil {
 		return nil, err
@@ -95,6 +105,9 @@ func (s *store) readConfigParts(name string) (inbounds, outbounds []jobj, err er
 }
 
 func (s *store) remove(name string) error {
+	if !validChainName(name) {
+		return os.ErrInvalid
+	}
 	cErr := removeIfExists(s.configPath(name))
 	mErr := removeIfExists(s.metaPath(name))
 	if mErr != nil {

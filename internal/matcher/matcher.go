@@ -32,6 +32,12 @@ func IsCIDR(pattern string) bool {
 	return kindOf(pattern) == RuleCIDR
 }
 
+// Normalize leaves the meaning of wildcards intact and treats DNS names as
+// case-insensitive, whether relative or fully qualified.
+func Normalize(pattern string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pattern), "."))
+}
+
 func Validate(pattern string) error {
 	if strings.TrimSpace(pattern) == "" {
 		return fmt.Errorf("pattern cannot be empty")
@@ -45,7 +51,7 @@ func Validate(pattern string) error {
 	if strings.Contains(pattern, "/") {
 		return fmt.Errorf("invalid domain pattern: contains '/'")
 	}
-	if strings.ContainsAny(pattern, "?[]") {
+	if strings.ContainsAny(pattern, "?[] \t\r\n\"\\|") {
 		return fmt.Errorf("invalid characters: only '*' allowed")
 	}
 	if strings.Count(pattern, "*") > 2 {

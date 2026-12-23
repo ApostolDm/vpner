@@ -181,7 +181,7 @@ func backupConfigs(stateDir string) (string, error) {
 		return "", nil
 	}
 	dest := filepath.Join(stateDir, "backup-"+time.Now().Format("20060102-150405"))
-	if err := os.MkdirAll(dest, 0755); err != nil {
+	if err := os.MkdirAll(dest, 0700); err != nil {
 		return "", err
 	}
 	for _, src := range matches {

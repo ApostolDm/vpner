@@ -20,17 +20,21 @@ import (
 
 const hedgeDelay = 300 * time.Millisecond
 
-func (r *Upstream) ForwardQuery(query []byte) ([]byte, error) {
+func (r *Upstream) forwardQuery(parent context.Context, question *dns.Msg) (*dns.Msg, error) {
+	query, err := question.Pack()
+	if err != nil {
+		return nil, err
+	}
 	if len(r.servers) == 0 {
 		return nil, errors.New("no DoH servers configured")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), secs(r.config.HTTPTimeout))
+	ctx, cancel := context.WithTimeout(parent, secs(r.config.HTTPTimeout))
 	defer cancel()
 
 	type result struct {
 		server *upstreamState
-		resp   []byte
+		resp   *dns.Msg
 		err    error
 	}
 
@@ -40,7 +44,12 @@ func (r *Upstream) ForwardQuery(query []byte) ([]byte, error) {
 		go func() {
 			start := time.Now()
 			resp, err := r.forwardToServer(ctx, s.server, query)
-			r.updateServerStat(s, time.Since(start), err)
+			if err == nil && !validReply(question, resp) {
+				err = errors.New("mismatched DoH reply")
+			}
+			if !errors.Is(err, context.Canceled) {
+				r.updateServerStat(s, time.Since(start), err)
+			}
 			ch <- result{server: s, resp: resp, err: err}
 		}()
 	}
@@ -58,10 +67,10 @@ func (r *Upstream) ForwardQuery(query []byte) ([]byte, error) {
 		case res := <-ch:
 			finished++
 			if res.err == nil {
-				logx.Debugf("doh server %s answered", res.server.server)
+				logx.Debugf("doh server %s answered", res.server.displayName())
 				return res.resp, nil
 			}
-			errs = append(errs, fmt.Sprintf("%s: %v", res.server.server, res.err))
+			errs = append(errs, fmt.Sprintf("%s: %v", res.server.displayName(), res.err))
 			if launched < len(servers) {
 				launch(servers[launched])
 				launched++
@@ -82,32 +91,27 @@ func (r *Upstream) ForwardQuery(query []byte) ([]byte, error) {
 	return nil, fmt.Errorf("all DoH servers failed: %s", strings.Join(errs, "; "))
 }
 
-func (r *Upstream) Resolve(ctx context.Context, host string) ([]net.IP, error) {
+func (r *Upstream) Resolve(ctx context.Context, host string, ipv6 bool) ([]net.IP, error) {
 	var ips []net.IP
 	var lastErr error
-	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+	types := []uint16{dns.TypeA}
+	if ipv6 {
+		types = append(types, dns.TypeAAAA)
+	}
+	for _, qtype := range types {
 		if err := ctx.Err(); err != nil {
 			return ips, err
 		}
 		msg := new(dns.Msg)
 		msg.SetQuestion(dns.Fqdn(host), qtype)
 		msg.RecursionDesired = true
-		packed, err := msg.Pack()
+		msg.Id = 0
+		resp, err := r.forwardQuery(ctx, msg)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		raw, err := r.ForwardQuery(packed)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		var resp dns.Msg
-		if err := resp.Unpack(raw); err != nil {
-			lastErr = err
-			continue
-		}
-		ips = append(ips, extractIPs(&resp)...)
+		ips = append(ips, extractIPs(resp)...)
 	}
 	if len(ips) == 0 && lastErr != nil {
 		return nil, lastErr
@@ -158,7 +162,7 @@ func (r *Upstream) updateServerStat(s *upstreamState, latency time.Duration, err
 	s.lastError = time.Now()
 }
 
-func (r *Upstream) forwardToServer(ctx context.Context, serverURL string, query []byte) ([]byte, error) {
+func (r *Upstream) forwardToServer(ctx context.Context, serverURL string, query []byte) (*dns.Msg, error) {
 	select {
 	case r.reqSem <- struct{}{}:
 		defer func() { <-r.reqSem }()
@@ -166,32 +170,30 @@ func (r *Upstream) forwardToServer(ctx context.Context, serverURL string, query 
 		return nil, ctx.Err()
 	}
 
-	u, err := url.Parse(serverURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL, bytes.NewReader(query))
 	if err != nil {
-		return nil, fmt.Errorf("invalid DoH url %q: %w", serverURL, err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(query))
-	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid DoH URL")
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	req.Header.Set("User-Agent", "vpner-dohclient/1.0")
+	req.Header.Set("User-Agent", "")
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
+		if u, ok := err.(*url.Error); ok {
+			err = u.Err
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("DoH HTTP %d", resp.StatusCode)
 	}
 	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); ct != "" &&
 		!strings.Contains(ct, "application/dns-message") {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return nil, fmt.Errorf("unexpected content-type %q: %q", ct, string(body))
+		return nil, fmt.Errorf("unexpected DoH content-type %q", ct)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65535))
@@ -206,5 +208,5 @@ func (r *Upstream) forwardToServer(ctx context.Context, serverURL string, query 
 	if err := msg.Unpack(body); err != nil {
 		return nil, fmt.Errorf("invalid dns message in DoH response: %w", err)
 	}
-	return body, nil
+	return &msg, nil
 }

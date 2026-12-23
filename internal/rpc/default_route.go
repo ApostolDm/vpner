@@ -100,14 +100,13 @@ func (s *VpnerServer) armDefaultRoute(d defaultRoute) ([]string, error) {
 	return s.iptables.SetDefaultTarget(vpnkind.Kind(d.Type), ipsetName)
 }
 
-func (s *VpnerServer) LoadDefaultRoute() {
+func (s *VpnerServer) LoadDefaultRoute() error {
 	d, err := loadDefaultRoute(s.routeFile)
 	if err != nil {
-		logx.Warnf("default route state: %v", err)
-		return
+		return fmt.Errorf("default route state: %w", err)
 	}
 	if !d.set() {
-		return
+		return nil
 	}
 	s.setRoute(d)
 	if !s.targetExists(d) {
@@ -118,12 +117,16 @@ func (s *VpnerServer) LoadDefaultRoute() {
 		logx.Warnf("default route: %s", w)
 	}
 	if err != nil && !errors.Is(err, firewall.ErrDefaultRoutePending) {
-		logx.Errorf("default route via %s: %v", d.Chain, err)
+		return fmt.Errorf("default route via %s: %w", d.Chain, err)
 	}
 	logx.Infof("default route: all LAN traffic via %s (%s)", d.Chain, d.Type)
+	return nil
 }
 
 func (s *VpnerServer) RefreshDefaultRoute() {
+	if err := s.iptables.RefreshGuard(); err != nil {
+		logx.Errorf("forwarding policy: %v", err)
+	}
 	s.iptables.RefreshDefaultRoute()
 }
 
@@ -146,10 +149,10 @@ func (s *VpnerServer) SetDefaultRoute(_ context.Context, req *grpcpb.DefaultRout
 	var pending string
 	if router {
 		if err := s.applyMarkRouting(vpnType, chain); err != nil {
-			if !errors.Is(err, netif.ErrInterfaceDown) {
+			if !errors.Is(err, netif.ErrInterfaceDown) && !s.iptables.KillSwitchEnabled() {
 				return errorGeneric(fmt.Sprintf("Failed to configure routing for %s: %v", chain, err)), nil
 			}
-			pending = fmt.Sprintf("interface %s is down, it activates when the interface comes up", chain)
+			pending = fmt.Sprintf("interface %s routing pending: %v", chain, err)
 		}
 	} else {
 		s.xrayMu.Lock()
@@ -171,7 +174,9 @@ func (s *VpnerServer) SetDefaultRoute(_ context.Context, req *grpcpb.DefaultRout
 		if prev.set() {
 			_, _ = s.armDefaultRoute(prev)
 		} else {
-			s.iptables.ClearDefaultTarget()
+			if err := s.iptables.ClearDefaultTarget(); err != nil {
+				logx.Errorf("rollback default route: %v", err)
+			}
 		}
 		if router && prev != next {
 			_ = s.dropMarkRoutingIfUnused(vpnType, chain)
@@ -205,12 +210,18 @@ func (s *VpnerServer) SetDefaultRoute(_ context.Context, req *grpcpb.DefaultRout
 	for _, w := range warnings {
 		lines = append(lines, "Warning: "+w)
 	}
+	if s.iptables.KillSwitchEnabled() {
+		lines = append(lines, "Kill switch enabled: direct LAN internet access blocked except for exclusions")
+		if !router && !s.info.TProxyEnabled {
+			lines = append(lines, "Note: REDIRECT is TCP-only; unproxied UDP (including QUIC) is blocked")
+		}
+	}
 	if !router {
-		if !s.info.TProxyEnabled {
+		if !s.info.TProxyEnabled && !s.iptables.KillSwitchEnabled() {
 			lines = append(lines, "Note: REDIRECT mode is TCP-only; UDP (QUIC, DNS to external resolvers) still bypasses the tunnel")
 		}
 		if info, err := s.xrayService.GetInfo(chain); err == nil && !info.AutoRun {
-			lines = append(lines, fmt.Sprintf("Note: autorun is off, the default route will not survive a reboot (vpnerctl xray autorun %s --enable)", chain))
+			lines = append(lines, fmt.Sprintf("Note: autorun is off, the chain will not start automatically at boot (vpnerctl xray autorun %s --enable)", chain))
 		}
 	}
 	return successGeneric(strings.Join(lines, "\n")), nil
@@ -221,8 +232,10 @@ func (s *VpnerServer) clearDefaultRoute() (*grpcpb.GenericResponse, error) {
 	if !prev.set() {
 		return successGeneric("Default route is not set: per-rule routing is active"), nil
 	}
+	if err := s.iptables.ClearDefaultTarget(); err != nil {
+		return errorGeneric(fmt.Sprintf("Failed to clear default route: %v", err)), nil
+	}
 	s.setRoute(defaultRoute{})
-	s.iptables.ClearDefaultTarget()
 	if vpnkind.IsRouterManaged(prev.Type) {
 		if err := s.dropMarkRoutingIfUnused(prev.Type, prev.Chain); err != nil {
 			logx.Warnf("default route: release %s: %v", prev.Chain, err)
@@ -234,9 +247,16 @@ func (s *VpnerServer) clearDefaultRoute() (*grpcpb.GenericResponse, error) {
 	return successGeneric("Default route disabled: per-rule routing is active"), nil
 }
 
+func (s *VpnerServer) fallbackStatus() string {
+	if s.iptables.KillSwitchEnabled() {
+		return "kill switch enabled, direct fallback blocked"
+	}
+	return "LAN traffic may use the WAN"
+}
+
 func (s *VpnerServer) defaultRouteStatus() *grpcpb.DefaultRouteStatus {
 	d := s.defaultRoute()
-	st := &grpcpb.DefaultRouteStatus{}
+	st := &grpcpb.DefaultRouteStatus{KillSwitch: s.iptables.KillSwitchEnabled(), KillSwitchError: s.iptables.KillSwitchError()}
 	if !d.set() {
 		return st
 	}
@@ -251,13 +271,13 @@ func (s *VpnerServer) defaultRouteStatus() *grpcpb.DefaultRouteStatus {
 		ipsetName, _ := firewall.IpsetName(d.Type, d.Chain)
 		switch {
 		case !s.iptables.MarkRouteKnown(ipsetName):
-			st.Reason = fmt.Sprintf("interface %s is down, LAN traffic is using the WAN", d.Chain)
+			st.Reason = fmt.Sprintf("interface %s is down, %s", d.Chain, s.fallbackStatus())
 		case routeErr != "":
 			st.Reason = "not applied: " + routeErr
 		case !applied:
 			st.Reason = "not applied yet"
 		case !s.iptables.MarkIntact(d.Type, d.Chain):
-			st.Reason = fmt.Sprintf("interface %s lost its route, LAN traffic is using the WAN", d.Chain)
+			st.Reason = fmt.Sprintf("interface %s lost its route, %s", d.Chain, s.fallbackStatus())
 		}
 	} else {
 		rt := s.xrayService.Runtimes()[d.Chain]
@@ -274,6 +294,9 @@ func (s *VpnerServer) defaultRouteStatus() *grpcpb.DefaultRouteStatus {
 		case !applied:
 			st.Reason = "not applied yet"
 		}
+	}
+	if s.iptables.KillSwitchEnabled() && routeErr != "" {
+		st.Reason = "not applied: " + routeErr
 	}
 	st.Active = st.Reason == ""
 	return st

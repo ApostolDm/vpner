@@ -13,6 +13,7 @@ import (
 	"github.com/ApostolDmitry/vpner/internal/logx"
 	"github.com/ApostolDmitry/vpner/internal/matcher"
 	"github.com/miekg/dns"
+	"golang.org/x/sync/singleflight"
 )
 
 type QueryStats struct {
@@ -41,7 +42,7 @@ type compiledResolverRule struct {
 }
 
 type IPSyncer interface {
-	PrepareAnswers(domain string, ips []net.IP) error
+	PrepareAnswers(domain string, ips []net.IP) (needsSync bool, err error)
 	SyncFromAnswers(domain string, ips []net.IP) error
 }
 
@@ -53,11 +54,8 @@ type ttlClamper interface {
 	ClampTTL(domain string) int
 }
 
-type syncPolicy interface {
-	AsyncSync() bool
-}
-
 type Server struct {
+	queries       singleflight.Group
 	config        conf.ServerConfig
 	connSemaphore chan struct{}
 	ipManager     IPSyncer
@@ -69,7 +67,6 @@ type Server struct {
 	tcpServer     *dns.Server
 	notifyStarted func()
 	metrics       queryMetrics
-	asyncSync     bool
 }
 
 func (s *Server) Stats() QueryStats {
@@ -84,6 +81,10 @@ func (s *Server) Stats() QueryStats {
 }
 
 func NewServer(cfg conf.ServerConfig, ipManager IPSyncer, resolver *Upstream) *Server {
+	return newServer(cfg, ipManager, resolver, compileResolvers(cfg.CustomResolve))
+}
+
+func newServer(cfg conf.ServerConfig, ipManager IPSyncer, resolver *Upstream, rules []compiledResolverRule) *Server {
 	s := &Server{
 		config:        cfg,
 		connSemaphore: make(chan struct{}, cfg.MaxConcurrentConn),
@@ -94,38 +95,40 @@ func NewServer(cfg conf.ServerConfig, ipManager IPSyncer, resolver *Upstream) *S
 	if cfg.CustomResolveTimeout > 0 {
 		s.customTimeout = time.Duration(cfg.CustomResolveTimeout) * time.Second
 	}
-	s.asyncSync = ipManager != nil
-	if p, ok := ipManager.(syncPolicy); ok {
-		s.asyncSync = p.AsyncSync()
-	}
 	if cfg.Cache == nil || *cfg.Cache {
 		s.cache = newAnswerCache(cfg.CacheMaxEntries)
 	}
 
-	for resolverAddr, entries := range cfg.CustomResolve {
+	s.customRules = rules
+	return s
+}
+
+func compileResolvers(config map[string][]string) []compiledResolverRule {
+	var rules []compiledResolverRule
+	for resolverAddr, entries := range config {
 		for _, raw := range entries {
 			if err := matcher.Validate(raw); err != nil {
 				logx.Errorf("invalid customResolve pattern %q: %v", raw, err)
 				continue
 			}
-			s.customRules = append(s.customRules, compiledResolverRule{
+			rules = append(rules, compiledResolverRule{
 				Upstream: normalizeResolverAddr(resolverAddr),
-				Pattern:  raw,
+				Pattern:  matcher.Normalize(raw),
 			})
 		}
 	}
-	return s
+	return rules
 }
 
 func (s *Server) Run(ctx context.Context) error {
-	dns.HandleFunc(".", s.handleDNSRequest)
+	handler := dns.HandlerFunc(s.handleDNSRequest)
 
 	addr := s.config.Listen
 	if addr == "" {
 		addr = ":" + strconv.Itoa(s.config.Port)
 	}
-	s.udpServer = &dns.Server{Addr: addr, Net: "udp"}
-	s.tcpServer = &dns.Server{Addr: addr, Net: "tcp"}
+	s.udpServer = &dns.Server{Addr: addr, Net: "udp", Handler: handler, UDPSize: 1232}
+	s.tcpServer = &dns.Server{Addr: addr, Net: "tcp", Handler: handler}
 	if s.notifyStarted != nil {
 		s.udpServer.NotifyStartedFunc = s.notifyStarted
 	}
@@ -168,11 +171,6 @@ func (s *Server) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 		m.SetRcode(r, dns.RcodeServerFailure)
 		reply(m)
 	}
-	countResult := func(m *dns.Msg) {
-		if m != nil && m.Rcode == dns.RcodeNameError {
-			s.metrics.nxdomain.Add(1)
-		}
-	}
 	s.metrics.total.Add(1)
 
 	defer func() {
@@ -191,125 +189,133 @@ func (s *Server) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 		logx.Infof("DNS query from %s: %s", source, questions)
 	}
 
+	if r.Opcode != dns.OpcodeQuery || len(r.Question) != 1 {
+		reply(new(dns.Msg).SetRcode(r, dns.RcodeFormatError))
+		return
+	}
 	domain := extractDomain(r)
-	customIP := s.matchCustomResolver(domain)
-
-	if customIP == "" && s.cache != nil {
-		if cached := s.cache.get(r); cached != nil {
-			s.metrics.cacheHits.Add(1)
-			s.maybeStripAAAA(domain, cached)
-			s.maybeClampTTL(domain, cached)
-			countResult(cached)
-			s.programRoutes(domain, cached)
-			reply(cached)
-			if domain != "" && s.asyncSync {
-				go s.processDomainAnswers(domain, cached)
-			}
-			return
-		}
-	}
-
-	select {
-	case s.connSemaphore <- struct{}{}:
-		defer func() { <-s.connSemaphore }()
-	default:
-		logx.Warnf("DNS server overloaded, dropping query")
-		servfail()
+	custom := matchCustomResolver(s.customRules, domain)
+	if (custom == "" && localOnly(domain, r.Question[0].Qtype)) ||
+		(r.Question[0].Qtype == dns.TypeAAAA && s.dropAAAA(domain)) {
+		msg := new(dns.Msg).SetReply(r)
+		msg.RecursionAvailable = true
+		reply(msg)
 		return
 	}
 
-	if customIP != "" {
-		if s.config.Verbose {
-			logx.Infof("Domain %s resolved via custom %s", domain, customIP)
-		}
-		client := &dns.Client{Net: "udp", Timeout: s.customTimeout}
-		resp, _, err := client.Exchange(r.Copy(), customIP)
-		if err != nil {
-			logx.Warnf("custom resolver %s error: %v", customIP, err)
-			servfail()
-			return
-		}
-		resp.Id = r.Id
-		s.maybeStripAAAA(domain, resp)
-		s.maybeClampTTL(domain, resp)
-		s.metrics.custom.Add(1)
-		countResult(resp)
-		s.programRoutes(domain, resp)
-		reply(resp)
-		if s.config.Verbose {
-			logx.Infof("DNS response to %s for %s (custom %s, %s): %s",
-				source, questions, customIP, formatRcode(resp), formatAnswers(resp))
-		}
-		if domain != "" && s.asyncSync {
-			go s.processDomainAnswers(domain, resp)
-		}
-		return
-	}
-
-	packed, err := r.Pack()
+	msg, err := s.lookup(r, custom)
 	if err != nil {
-		logx.Warnf("DNS pack error: %v", err)
+		logx.Warnf("DNS lookup failed: %v", err)
 		servfail()
 		return
 	}
-
-	resp, err := s.resolver.ForwardQuery(packed)
-	if err != nil {
-		logx.Warnf("DoH forward error: %v", err)
-		servfail()
-		return
-	}
-
-	msg := new(dns.Msg)
-	if err := msg.Unpack(resp); err != nil {
-		logx.Warnf("DNS unpack error: %v", err)
-		servfail()
-		return
-	}
-	msg.Id = r.Id
-	s.metrics.doh.Add(1)
-	countResult(msg)
-	if s.cache != nil {
-		s.cache.put(msg)
+	msg.Id, msg.Question = r.Id, r.Question
+	if msg.Rcode == dns.RcodeNameError {
+		s.metrics.nxdomain.Add(1)
 	}
 	s.maybeStripAAAA(domain, msg)
 	s.maybeClampTTL(domain, msg)
-	s.programRoutes(domain, msg)
+
+	var ips []net.IP
+	var needsSync bool
+	if s.ipManager != nil && domain != "" && msg.Rcode == dns.RcodeSuccess {
+		ips = extractIPs(msg)
+		if len(ips) != 0 {
+			needsSync, err = s.ipManager.PrepareAnswers(domain, ips)
+			if err != nil {
+				logx.Warnf("DNS route installation failed: %v", err)
+				if p, ok := s.ipManager.(interface{ FailClosed() bool }); ok && p.FailClosed() {
+					servfail()
+					return
+				}
+			}
+		}
+	}
+	msg.Compress = true
+	if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
+		size := dns.MinMsgSize
+		if opt := r.IsEdns0(); opt != nil {
+			size = min(1232, int(opt.UDPSize()))
+		}
+		msg.Truncate(size)
+	}
 	reply(msg)
 	if s.config.Verbose {
-		logx.Infof("DNS response to %s for %s (%s): %s",
-			source, questions, formatRcode(msg), formatAnswers(msg))
+		logx.Infof("DNS response to %s for %s (%s): %s", source, questions, formatRcode(msg), formatAnswers(msg))
 	}
-	if domain != "" && s.asyncSync {
-		go s.processDomainAnswers(domain, msg)
-	}
-}
-
-func (s *Server) programRoutes(domain string, msg *dns.Msg) {
-	defer logx.Recover("programRoutes " + domain)
-	if domain == "" || s.ipManager == nil || msg == nil {
-		return
-	}
-	ips := extractIPs(msg)
-	if len(ips) == 0 {
-		return
-	}
-	if err := s.ipManager.PrepareAnswers(domain, ips); err != nil {
-		logx.Warnf("IP rule fast add error for domain %s: %v", domain, err)
+	if needsSync {
+		go s.processDomainAnswers(domain, ips)
 	}
 }
 
-func (s *Server) processDomainAnswers(domain string, msg *dns.Msg) {
+// Coalesce only the upstream lookup. Each client gets a private response
+// and runs the current routing policy, including on cache hits.
+func (s *Server) lookup(r *dns.Msg, custom string) (*dns.Msg, error) {
+	key := cacheKey(r)
+	if custom != "" {
+		// Never share private answers with DoH or a different resolver.
+		key = custom + "\x00" + key
+	}
+	if s.cache != nil {
+		if cached := s.cache.get(key, r); cached != nil {
+			s.metrics.cacheHits.Add(1)
+			return cached, nil
+		}
+	}
+	result, err, shared := s.queries.Do(key, func() (any, error) {
+		// A previous flight can finish between the first read and Do.
+		if s.cache != nil {
+			if cached := s.cache.get(key, r); cached != nil {
+				s.metrics.cacheHits.Add(1)
+				return cached, nil
+			}
+		}
+		select {
+		case s.connSemaphore <- struct{}{}:
+			defer func() { <-s.connSemaphore }()
+		default:
+			return nil, fmt.Errorf("DNS server overloaded")
+		}
+		query := upstreamQuery(r)
+		var msg *dns.Msg
+		var err error
+		if custom != "" {
+			query.Id = dns.Id()
+			msg, err = exchangeDNS("udp", custom, query, s.customTimeout)
+			if err == nil && msg.Truncated {
+				msg, err = exchangeDNS("tcp", custom, query, s.customTimeout)
+			}
+			s.metrics.custom.Add(1)
+		} else {
+			msg, err = s.resolver.forwardQuery(context.Background(), query)
+			s.metrics.doh.Add(1)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !validReply(query, msg) {
+			return nil, fmt.Errorf("mismatched upstream DNS reply")
+		}
+		stripClientOptions(msg)
+		if s.cache != nil {
+			s.cache.store(key, msg, custom != "")
+		}
+		return msg, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	msg := result.(*dns.Msg)
+	if shared {
+		msg = msg.Copy()
+	}
+	return msg, nil
+}
+
+func (s *Server) processDomainAnswers(domain string, ips []net.IP) {
 	defer logx.Recover("processDomainAnswers " + domain)
-	if s.ipManager == nil || msg == nil {
-		return
-	}
-	ips := extractIPs(msg)
-	if len(ips) == 0 {
-		return
-	}
 	if err := s.ipManager.SyncFromAnswers(domain, ips); err != nil {
-		logx.Warnf("IP rule sync error for domain %s: %v", domain, err)
+		logx.Warnf("IP rule sync error: %v", err)
 	}
 }
 
@@ -342,24 +348,6 @@ func clampMsgTTL(m *dns.Msg, limit uint32) {
 	}
 }
 
-func (s *Server) maybeStripAAAA(domain string, msg *dns.Msg) {
-	if domain == "" || msg == nil || len(msg.Answer) == 0 {
-		return
-	}
-	f, ok := s.ipManager.(aaaaFilter)
-	if !ok || !f.DropAAAA(domain) {
-		return
-	}
-	filtered := msg.Answer[:0]
-	for _, rr := range msg.Answer {
-		if rr.Header().Rrtype == dns.TypeAAAA {
-			continue
-		}
-		filtered = append(filtered, rr)
-	}
-	msg.Answer = filtered
-}
-
 func normalizeResolverAddr(addr string) string {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
@@ -371,9 +359,8 @@ func normalizeResolverAddr(addr string) string {
 	return addr
 }
 
-func (s *Server) matchCustomResolver(domain string) string {
-	domain = strings.TrimSuffix(domain, ".")
-	for _, rule := range s.customRules {
+func matchCustomResolver(rules []compiledResolverRule, domain string) string {
+	for _, rule := range rules {
 		if matcher.Match(rule.Pattern, domain) {
 			return rule.Upstream
 		}
@@ -383,7 +370,7 @@ func (s *Server) matchCustomResolver(domain string) string {
 
 func extractDomain(msg *dns.Msg) string {
 	if len(msg.Question) > 0 {
-		return strings.TrimSuffix(msg.Question[0].Name, ".")
+		return matcher.Normalize(msg.Question[0].Name)
 	}
 	return ""
 }
@@ -440,24 +427,4 @@ func formatRemoteAddr(w dns.ResponseWriter) string {
 		return host
 	}
 	return addr.String()
-}
-
-func extractIPs(msg *dns.Msg) []net.IP {
-	if msg == nil {
-		return nil
-	}
-	ips := make([]net.IP, 0, len(msg.Answer))
-	for _, rr := range msg.Answer {
-		switch record := rr.(type) {
-		case *dns.A:
-			if record.A != nil {
-				ips = append(ips, record.A)
-			}
-		case *dns.AAAA:
-			if record.AAAA != nil {
-				ips = append(ips, record.AAAA)
-			}
-		}
-	}
-	return ips
 }

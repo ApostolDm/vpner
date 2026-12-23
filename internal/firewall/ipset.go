@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ApostolDmitry/vpner/internal/logx"
 )
@@ -60,11 +62,7 @@ type IPSet struct {
 	Timeout int
 }
 
-func initCheck() error {
-	if ipsetPath != "" {
-		return nil
-	}
-
+var initCheck = sync.OnceValue(func() error {
 	path, err := exec.LookPath("ipset")
 	if err != nil {
 		return errIpsetNotFound
@@ -79,7 +77,7 @@ func initCheck() error {
 	}
 
 	return nil
-}
+})
 
 func ipsetPresent(name string) bool {
 	return exec.Command(ipsetPath, "-q", "-t", "list", name).Run() == nil
@@ -135,16 +133,6 @@ func (s *IPSet) Add(entry string, timeout int) error {
 	return nil
 }
 
-func (s *IPSet) AddComment(entry, comment string, timeout int) error {
-	args := []string{"add", s.Name, entry}
-	args = append(args, s.timeoutArgs(timeout)...)
-	args = append(args, "comment", comment, "-exist")
-	if out, err := exec.Command(ipsetPath, args...).CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to add entry %s with comment: %v (%s)", entry, err, out)
-	}
-	return nil
-}
-
 func buildBulkAddScript(setName string, entries []string, comment string, timeout int, hasTimeout bool) string {
 	var buf bytes.Buffer
 	for _, entry := range entries {
@@ -156,9 +144,12 @@ func buildBulkAddScript(setName string, entries []string, comment string, timeou
 			buf.WriteString(" timeout ")
 			buf.WriteString(strconv.Itoa(timeout))
 		}
-		buf.WriteString(" comment \"")
-		buf.WriteString(comment)
-		buf.WriteString("\"\n")
+		if comment != "" {
+			buf.WriteString(" comment \"")
+			buf.WriteString(comment)
+			buf.WriteByte('"')
+		}
+		buf.WriteByte('\n')
 	}
 	return buf.String()
 }
@@ -170,19 +161,14 @@ func (s *IPSet) BulkAddComment(entries []string, comment string, timeout int) er
 	if err := initCheck(); err != nil {
 		return err
 	}
+	if !safeKeepaliveComment(comment) {
+		return fmt.Errorf("invalid characters in ipset comment")
+	}
 	script := buildBulkAddScript(s.Name, entries, comment, timeout, s.Timeout > 0)
 	cmd := exec.Command(ipsetPath, "-exist", "restore")
 	cmd.Stdin = strings.NewReader(script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to bulk add %d entries to %s: %v (%s)", len(entries), s.Name, err, out)
-	}
-	return nil
-}
-
-func (s *IPSet) Del(entry string) error {
-	out, err := exec.Command(ipsetPath, "del", s.Name, entry, "-exist").CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to delete entry %s: %v (%s)", entry, err, out)
 	}
 	return nil
 }
@@ -415,55 +401,55 @@ func parseCommentFromLine(line string) string {
 	return fields[0]
 }
 
-func extractEntriesWithComments(data []byte, name string) []ipsetEntry {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+// Read incrementally: an ipset dump may contain tens of thousands of
+// unrelated entries. The optional domain is a cheap prefilter; callers
+// still verify the exact comment before modifying any address.
+func scanCommentedEntries(r io.Reader, name, domain string) ([]ipsetEntry, error) {
+	scanner := bufio.NewScanner(r)
+	prefix := []byte("add " + name + " ")
+	needle := []byte(domain)
 	var entries []ipsetEntry
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "add ") {
+		line, ok := bytes.CutPrefix(scanner.Bytes(), prefix)
+		if !ok || !bytes.Contains(line, needle) {
 			continue
 		}
-		parts := strings.Fields(line)
-		if len(parts) < 3 || parts[1] != name {
+		ip, _, ok := bytes.Cut(line, []byte(" "))
+		if !ok {
 			continue
 		}
-		entries = append(entries, ipsetEntry{
-			Entry:   parts[2],
-			Comment: parseCommentFromLine(line),
-		})
+		comment := parseCommentFromLine(string(line))
+		if comment != "" {
+			entries = append(entries, ipsetEntry{Entry: string(ip), Comment: comment})
+		}
 	}
-	return entries
+	return entries, scanner.Err()
 }
 
-func listEntriesWithComments(name string) ([]ipsetEntry, error) {
+func listEntriesWithComments(name, domain string) ([]ipsetEntry, error) {
 	if err := initCheck(); err != nil {
 		return nil, err
 	}
-	if !ipsetPresent(name) {
-		return nil, nil
-	}
-	data, err := exec.Command(ipsetPath, "save", name).CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("failed to inspect ipset %s: %v (%s)", name, err, data)
-	}
-	return extractEntriesWithComments(data, name), nil
-}
-
-func entriesByCommentPrefix(name, prefix string) ([]string, error) {
-	if prefix == "" {
-		return nil, nil
-	}
-	entries, err := listEntriesWithComments(name)
+	cmd := exec.Command(ipsetPath, "save", name)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	var out []string
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Comment, prefix) {
-			out = append(out, entry.Entry)
-		}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
 	}
-	return out, nil
+	entries, scanErr := scanCommentedEntries(stdout, name, domain)
+	stdout.Close()
+	if err := cmd.Wait(); err != nil {
+		// Deleting a rule can involve a family that was never created.
+		if domain == "" && !ipsetPresent(name) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to inspect ipset %s: %w (%s)", name, err, stderr.String())
+	}
+	return entries, scanErr
 }
 
 func removeEntries(name string, entries []string) error {
@@ -473,16 +459,14 @@ func removeEntries(name string, entries []string) error {
 	if err := initCheck(); err != nil {
 		return err
 	}
-	if !ipsetPresent(name) {
-		return nil
-	}
-
-	var errs []error
+	var script strings.Builder
 	for _, entry := range entries {
-		if out, err := exec.Command(ipsetPath, "del", name, entry, "-exist").CombinedOutput(); err != nil {
-			logx.Warnf("ipset: failed to delete %s from %s: %v (%s)", entry, name, err, strings.TrimSpace(string(out)))
-			errs = append(errs, fmt.Errorf("del %s: %w", entry, err))
-		}
+		fmt.Fprintf(&script, "del %s %s\n", name, entry)
 	}
-	return errors.Join(errs...)
+	cmd := exec.Command(ipsetPath, "-exist", "restore")
+	cmd.Stdin = strings.NewReader(script.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("remove entries from %s: %w (%s)", name, err, out)
+	}
+	return nil
 }

@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ApostolDmitry/vpner/internal/logx"
@@ -39,7 +40,7 @@ func (i *IptablesManager) AddMarkRoute(vpnType vpnkind.Kind, ipsetName string, l
 		return fmt.Errorf("no LAN interfaces configured for %s routing", vpnType)
 	}
 
-	if err := i.AddRules(vpnType, ipsetName, 0, lanIfaces[0], vpnIface); err != nil {
+	if err := i.AddRules(vpnType, ipsetName, lanIfaces[0], vpnIface); err != nil {
 		_ = i.RemoveMarkRoute(ipsetName)
 		return err
 	}
@@ -63,6 +64,7 @@ func (i *IptablesManager) SyncMarkRoute(ipsetName, vpnIface string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	defer i.updateGuardLocked()
 	if err := i.syncMarkRouteForFamily(familyV4, i.routingV4, ipsetName, vpnIface); err != nil {
 		return err
 	}
@@ -127,16 +129,16 @@ func (i *IptablesManager) MarkRouteIntact(ipsetName string) bool {
 		return false
 	}
 	if !ok6 || info6.VPNType == vpnkind.Xray {
-		return true
+		return !i.ipv6Enabled
 	}
 	return markRouteFamilyIntact(familyV6, info6)
 }
 
 func markRouteFamilyIntact(f ipFamily, info vpnRoutingInfo) bool {
-	if info.TableID == 0 || info.Dev == "" {
-		return true
+	if info.TableID == 0 || info.Dev == "" || info.Mark == 0 {
+		return false
 	}
-	return routeTablePopulated(f, info.TableID)
+	return routeTablePopulated(f, info.TableID) && ipRuleExists(f, strconv.Itoa(info.Mark), strconv.Itoa(info.TableID))
 }
 
 func (i *IptablesManager) RemoveMarkRoute(ipsetName string) error {

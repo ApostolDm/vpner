@@ -26,7 +26,6 @@ type runtimeGraph struct {
 }
 
 func buildRuntimeGraph(cfg conf.FullConfig) (*runtimeGraph, error) {
-	upstream := resolver.NewUpstream(cfg.DoH)
 	ipsetRegistry := firewall.NewIPSetRegistry()
 
 	tproxyEnabled := cfg.Network.EnableTProxy
@@ -53,7 +52,6 @@ func buildRuntimeGraph(cfg conf.FullConfig) (*runtimeGraph, error) {
 	}
 
 	iptables := firewall.NewIptablesManager(cfg.Network.EnableIPv6, tproxyEnabled, cfg.Network.IPSetEntryTimeout, cfg.Network.LocalExceptions, cfg.Network.LANInterfaces)
-	iptables.CleanupStaleState()
 
 	ifManager := netif.NewInterfaceManager("")
 	xraySvc := proxysvc.New(xrayMgr)
@@ -71,7 +69,11 @@ func buildRuntimeGraph(cfg conf.FullConfig) (*runtimeGraph, error) {
 		return nil, fmt.Errorf("failed to init unblock manager: %w", err)
 	}
 
-	ipRules := firewall.NewIpRuleManager(unblockManager, unblockManager.RuntimeOptions(), ipsetRegistry)
+	opts := unblockManager.RuntimeOptions()
+	opts.KillSwitch = cfg.Network.KillSwitch
+	opts.Exclude = cfg.Network.Exclude
+	ipRules := firewall.NewIpRuleManager(unblockManager, opts, ipsetRegistry)
+	upstream := resolver.NewUpstream(cfg.DoH)
 	dnsSvc := resolver.NewService(cfg.DNSServer, ipRules, upstream)
 
 	srv := rpc.NewVpnerServer(rpc.Dependencies{
@@ -92,7 +94,24 @@ func buildRuntimeGraph(cfg conf.FullConfig) (*runtimeGraph, error) {
 		DefaultRouteFile: filepath.Join(filepath.Dir(cfg.UnblockRulesPath), rpc.DefaultRouteFileName),
 	})
 	iptables.SetDefaultRouteObserver(ipRules.SetDefaultRoute)
-	srv.LoadDefaultRoute()
+	if err := srv.LoadDefaultRoute(); err != nil {
+		upstream.Close()
+		return nil, err
+	}
+	groups := unblockManager.Groups()
+	if err := iptables.ConfigurePolicy(opts.KillSwitch, len(opts.Exclude) != 0, groups); err != nil {
+		upstream.Close()
+		return nil, fmt.Errorf("configure LAN policy: %w", err)
+	}
+	if err := ipRules.PruneExcluded(groups); err != nil {
+		upstream.Close()
+		return nil, fmt.Errorf("prepare network.exclude: %w", err)
+	}
+	if opts.KillSwitch {
+		unblockManager.SetGroupObserver(iptables.SetProtectedGroups)
+		logx.Infof("Kill switch enabled for LAN interfaces %v", cfg.Network.LANInterfaces)
+	}
+	iptables.CleanupStaleState()
 
 	return &runtimeGraph{
 		dnsService: dnsSvc,

@@ -247,3 +247,15 @@ func decodeConfig(t *testing.T, data []byte) testConfig {
 	}
 	return cfg
 }
+
+func TestRejectInvalidChainPaths(t *testing.T) {
+	s := store{dir: t.TempDir()}
+	for _, name := range []string{"", ".", "..", "../xray1", "/xray2", "xray3/sub"} {
+		if s.exists(name) || s.remove(name) == nil {
+			t.Fatalf("accepted chain name %q", name)
+		}
+		if _, err := s.readMeta(name); err != os.ErrInvalid {
+			t.Fatalf("unexpected metadata error %v", err)
+		}
+	}
+}

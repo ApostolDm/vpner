@@ -204,7 +204,7 @@ func managedSetNames() ([]string, error) {
 	}
 	var names []string
 	for _, name := range strings.Fields(string(out)) {
-		if strings.HasPrefix(name, defaultTag+"-") {
+		if strings.HasPrefix(name, defaultTag+"-") && name != "vpner-direct" && name != "vpner-direct-6" {
 			names = append(names, name)
 		}
 	}

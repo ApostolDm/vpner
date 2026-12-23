@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ApostolDmitry/vpner/internal/matcher"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,7 +26,6 @@ type UpstreamConfig struct {
 	Servers            []string `yaml:"servers"`
 	Resolvers          []string `yaml:"resolvers"`
 	CacheTTL           int      `yaml:"cache-ttl"`
-	Verbose            bool     `yaml:"verbose"`
 	InsecureSkipVerify bool     `yaml:"insecure-skip-verify"`
 
 	HTTPTimeout           int  `yaml:"http-timeout"`
@@ -69,6 +69,8 @@ type GRPCConfig struct {
 }
 
 type NetworkConfig struct {
+	KillSwitch             bool     `yaml:"kill-switch"`
+	Exclude                []string `yaml:"exclude"`
 	LANInterface           string   `yaml:"lan-interface"`
 	LANInterfaces          []string `yaml:"lan-interfaces"`
 	EnableIPv6             bool     `yaml:"enable-ipv6"`
@@ -128,7 +130,7 @@ func LoadFullConfig(path string) (*FullConfig, error) {
 	if cfg.DNSServer.Port == 0 {
 		cfg.DNSServer.Port = 53
 	}
-	if cfg.DNSServer.MaxConcurrentConn == 0 {
+	if cfg.DNSServer.MaxConcurrentConn <= 0 {
 		cfg.DNSServer.MaxConcurrentConn = 100
 	}
 	if cfg.GRPC.TCP.Address == "" {
@@ -136,6 +138,13 @@ func LoadFullConfig(path string) (*FullConfig, error) {
 	}
 	if cfg.DoH.CacheTTL == 0 {
 		cfg.DoH.CacheTTL = 300
+	}
+	for j, raw := range cfg.Network.Exclude {
+		pattern := matcher.Normalize(raw)
+		if matcher.Validate(pattern) != nil || matcher.IsIP(pattern) || matcher.IsCIDR(pattern) || strings.Trim(pattern, "*.") == "" || strings.ContainsAny(pattern, ":@") {
+			return nil, fmt.Errorf("network.exclude: expected a domain or wildcard pattern, got %q", raw)
+		}
+		cfg.Network.Exclude[j] = pattern
 	}
 	cfg.Network.LANInterfaces = normalizeInterfaces(cfg.Network.LANInterfaces, cfg.Network.LANInterface)
 	if len(cfg.Network.LANInterfaces) == 0 {
@@ -157,6 +166,12 @@ func LoadFullConfig(path string) (*FullConfig, error) {
 		cfg.Network.ClampDNSTTL = autoClampTTL(cfg.Network.IPSetEntryTimeout)
 	case cfg.Network.ClampDNSTTL < 0:
 		cfg.Network.ClampDNSTTL = 0
+	}
+	if cfg.Network.KillSwitch && cfg.Network.IPSetEntryTimeout > 0 {
+		// A client must re-query before a throttled ipset entry can expire.
+		if limit := autoClampTTL(cfg.Network.IPSetEntryTimeout); cfg.Network.ClampDNSTTL == 0 || cfg.Network.ClampDNSTTL > limit {
+			cfg.Network.ClampDNSTTL = limit
+		}
 	}
 	if cfg.Runtime.MemoryLimitMB == 0 {
 		cfg.Runtime.MemoryLimitMB = 64

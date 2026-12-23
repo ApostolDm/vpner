@@ -214,13 +214,15 @@ func (x *DefaultRouteRequest) GetChainName() string {
 }
 
 type DefaultRouteStatus struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ChainName     string                 `protobuf:"bytes,1,opt,name=chain_name,json=chainName,proto3" json:"chain_name,omitempty"`
-	Type          string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
-	Active        bool                   `protobuf:"varint,3,opt,name=active,proto3" json:"active,omitempty"`
-	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ChainName       string                 `protobuf:"bytes,1,opt,name=chain_name,json=chainName,proto3" json:"chain_name,omitempty"`
+	Type            string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	Active          bool                   `protobuf:"varint,3,opt,name=active,proto3" json:"active,omitempty"`
+	Reason          string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	KillSwitch      bool                   `protobuf:"varint,5,opt,name=kill_switch,json=killSwitch,proto3" json:"kill_switch,omitempty"`
+	KillSwitchError string                 `protobuf:"bytes,6,opt,name=kill_switch_error,json=killSwitchError,proto3" json:"kill_switch_error,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *DefaultRouteStatus) Reset() {
@@ -277,6 +279,20 @@ func (x *DefaultRouteStatus) GetActive() bool {
 func (x *DefaultRouteStatus) GetReason() string {
 	if x != nil {
 		return x.Reason
+	}
+	return ""
+}
+
+func (x *DefaultRouteStatus) GetKillSwitch() bool {
+	if x != nil {
+		return x.KillSwitch
+	}
+	return false
+}
+
+func (x *DefaultRouteStatus) GetKillSwitchError() string {
+	if x != nil {
+		return x.KillSwitchError
 	}
 	return ""
 }
@@ -1493,13 +1509,16 @@ const file_vpner_proto_rawDesc = "" +
 	"\rdefault_route\x18\x0e \x01(\v2\x19.vpner.DefaultRouteStatusR\fdefaultRoute\"4\n" +
 	"\x13DefaultRouteRequest\x12\x1d\n" +
 	"\n" +
-	"chain_name\x18\x01 \x01(\tR\tchainName\"w\n" +
+	"chain_name\x18\x01 \x01(\tR\tchainName\"\xc4\x01\n" +
 	"\x12DefaultRouteStatus\x12\x1d\n" +
 	"\n" +
 	"chain_name\x18\x01 \x01(\tR\tchainName\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x16\n" +
 	"\x06active\x18\x03 \x01(\bR\x06active\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xe0\x01\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x12\x1f\n" +
+	"\vkill_switch\x18\x05 \x01(\bR\n" +
+	"killSwitch\x12*\n" +
+	"\x11kill_switch_error\x18\x06 \x01(\tR\x0fkillSwitchError\"\xe0\x01\n" +
 	"\fRuntimeStats\x12(\n" +
 	"\x10heap_alloc_bytes\x18\x01 \x01(\x04R\x0eheapAllocBytes\x12$\n" +
 	"\x0eheap_sys_bytes\x18\x02 \x01(\x04R\fheapSysBytes\x12\x1b\n" +

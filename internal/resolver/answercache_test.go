@@ -1,12 +1,17 @@
 package resolver
 
 import (
+	"errors"
 	"net"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 )
+
+func (c *answerCache) put(msg *dns.Msg) { c.store(cacheKey(msg), msg, false) }
 
 func positiveA(name string, ttl uint32) *dns.Msg {
 	m := new(dns.Msg)
@@ -28,7 +33,7 @@ func TestAnswerCacheHitMirrorsIdAndDecrementsTTL(t *testing.T) {
 	q.SetQuestion("example.com.", dns.TypeA)
 	q.Id = 4242
 
-	got := c.get(q)
+	got := c.get(cacheKey(q), q)
 	if got == nil {
 		t.Fatal("expected a cache hit")
 	}
@@ -41,13 +46,13 @@ func TestAnswerCacheHitMirrorsIdAndDecrementsTTL(t *testing.T) {
 
 	ci := new(dns.Msg)
 	ci.SetQuestion("EXAMPLE.COM.", dns.TypeA)
-	if c.get(ci) == nil {
+	if c.get(cacheKey(ci), ci) == nil {
 		t.Fatal("expected case-insensitive hit")
 	}
 
 	aaaa := new(dns.Msg)
 	aaaa.SetQuestion("example.com.", dns.TypeAAAA)
-	if c.get(aaaa) != nil {
+	if c.get(cacheKey(aaaa), aaaa) != nil {
 		t.Fatal("different qtype must miss")
 	}
 }
@@ -68,7 +73,7 @@ func TestAnswerCacheSkipsNonPositive(t *testing.T) {
 	for _, name := range []string{"nope.com.", "empty.com."} {
 		q := new(dns.Msg)
 		q.SetQuestion(name, dns.TypeA)
-		if c.get(q) != nil {
+		if c.get(cacheKey(q), q) != nil {
 			t.Fatalf("%s should not be cached (non-positive)", name)
 		}
 	}
@@ -103,14 +108,14 @@ func TestAnswerCacheNegativeWithSOA(t *testing.T) {
 
 	q := new(dns.Msg)
 	q.SetQuestion("ghost.com.", dns.TypeA)
-	got := c.get(q)
+	got := c.get(cacheKey(q), q)
 	if got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("NXDOMAIN with SOA should be cached, got %v", got)
 	}
 
 	q2 := new(dns.Msg)
 	q2.SetQuestion("noaaaa.com.", dns.TypeAAAA)
-	if g := c.get(q2); g == nil || g.Rcode != dns.RcodeSuccess || len(g.Answer) != 0 {
+	if g := c.get(cacheKey(q2), q2); g == nil || g.Rcode != dns.RcodeSuccess || len(g.Answer) != 0 {
 		t.Fatalf("NODATA with SOA should be cached as empty NoError, got %v", g)
 	}
 }
@@ -135,7 +140,11 @@ func TestAnswerCachePreservesEDNSOPT(t *testing.T) {
 
 	q := new(dns.Msg)
 	q.SetQuestion("edns.com.", dns.TypeA)
-	got := c.get(q)
+	if c.get(cacheKey(q), q) != nil {
+		t.Fatal("non-EDNS request reused DNSSEC response")
+	}
+	q.SetEdns0(1232, true)
+	got := c.get(cacheKey(q), q)
 	if got == nil {
 		t.Fatal("expected hit")
 	}
@@ -168,7 +177,89 @@ func TestAnswerCacheExpires(t *testing.T) {
 
 	q := new(dns.Msg)
 	q.SetQuestion("x.com.", dns.TypeA)
-	if c.get(q) != nil {
+	if c.get(cacheKey(q), q) != nil {
 		t.Fatal("expired entry must miss")
+	}
+}
+
+func TestAnswerCacheLRU(t *testing.T) {
+	c := newAnswerCache(2)
+	a, b, d := positiveA("a.example", 60), positiveA("b.example", 60), positiveA("d.example", 60)
+	c.put(a)
+	c.put(b)
+	c.put(b)
+	if c.get(cacheKey(a), a) == nil {
+		t.Fatal("updating an existing record evicted a different key")
+	}
+	c.put(d)
+	if c.order.Len() != 2 || len(c.entries) != 2 || c.get(cacheKey(b), b) != nil || c.get(cacheKey(a), a) == nil {
+		t.Fatal("cache should retain recently used answers at capacity")
+	}
+}
+
+func TestCustomCacheLifetimeAndScope(t *testing.T) {
+	c := newAnswerCache(8)
+	m := positiveA("a.example", 600)
+	key := "local\x00" + cacheKey(m)
+	c.store(key, m, true)
+	if c.entries[key] == nil || c.entries[key].ttl != 30*time.Second || c.get(cacheKey(m), m) != nil {
+		t.Fatal("private answer escaped its cache scope or lifetime")
+	}
+	m.Answer[0].Header().Ttl = 5
+	c.store(key, m, true)
+	if c.entries[key].ttl != 5*time.Second {
+		t.Fatal("a short upstream TTL was extended")
+	}
+	m.Answer = nil
+	m.Ns = []dns.RR{soaAuthority("example", 600, 60)}
+	c.store("negative", m, true)
+	if c.entries["negative"] != nil {
+		t.Fatal("negative private answers should not be cached")
+	}
+}
+
+func TestCustomDNSReusesOnlySameResolver(t *testing.T) {
+	start := func(ip string) (string, *atomic.Int32) {
+		t.Helper()
+		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			t.Skipf("loopback UDP unavailable: %v", err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count atomic.Int32
+		server := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			count.Add(1)
+			m := new(dns.Msg).SetReply(q)
+			m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(ip)}}
+			if err := w.WriteMsg(m); err != nil {
+				t.Error(err)
+			}
+		})}
+		go func() {
+			if err := server.ActivateAndServe(); err != nil {
+				t.Error(err)
+			}
+		}()
+		t.Cleanup(func() { _ = server.Shutdown() })
+		return conn.LocalAddr().String(), &count
+	}
+	first, n1 := start("192.0.2.1")
+	second, n2 := start("192.0.2.2")
+	s := newTestServer(nil)
+	req := new(dns.Msg).SetQuestion("custom.example.", dns.TypeA)
+	for i := range 20 {
+		resolver, want := first, "192.0.2.1"
+		if i%2 == 1 {
+			resolver, want = second, "192.0.2.2"
+		}
+		resp, err := s.lookup(req, resolver)
+		if err != nil || len(resp.Answer) != 1 || resp.Answer[0].(*dns.A).A.String() != want {
+			t.Fatalf("incorrect response from %s: %v %v", resolver, resp, err)
+		}
+	}
+	if n1.Load() != 1 || n2.Load() != 1 || s.Stats().CacheHits != 18 {
+		t.Fatalf("private upstream counts: %d, %d, stats %+v", n1.Load(), n2.Load(), s.Stats())
 	}
 }

@@ -15,13 +15,13 @@ type recordingSyncer struct {
 	synced   chan string
 }
 
-func (r *recordingSyncer) PrepareAnswers(domain string, ips []net.IP) error {
+func (r *recordingSyncer) PrepareAnswers(domain string, ips []net.IP) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, ip := range ips {
 		r.prepared = append(r.prepared, domain+"/"+ip.String())
 	}
-	return nil
+	return true, nil
 }
 
 func (r *recordingSyncer) SyncFromAnswers(domain string, ips []net.IP) error {
@@ -185,7 +185,7 @@ func TestCacheStoresUnstrippedAnswer(t *testing.T) {
 
 	req := new(dns.Msg)
 	req.SetQuestion("v6.example.com.", dns.TypeAAAA)
-	cached := cache.get(req)
+	cached := cache.get(cacheKey(req), req)
 	if cached == nil {
 		t.Fatal("expected cached answer")
 	}

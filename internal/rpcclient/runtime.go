@@ -16,7 +16,6 @@ type Runtime struct {
 	conn     *grpc.ClientConn
 	client   grpcpb.VpnerManagerClient
 	password string
-	target   string
 }
 
 func NewRuntime(opts ResolvedOptions) (*Runtime, error) {
@@ -25,11 +24,14 @@ func NewRuntime(opts ResolvedOptions) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", target, err)
 	}
+	// UNIX socket access is controlled by its file permissions.
+	if strings.HasPrefix(target, "unix:") {
+		opts.Password = ""
+	}
 	return &Runtime{
 		conn:     conn,
 		client:   grpcpb.NewVpnerManagerClient(conn),
 		password: opts.Password,
-		target:   target,
 	}, nil
 }
 

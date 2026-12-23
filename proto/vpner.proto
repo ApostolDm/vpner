@@ -65,6 +65,8 @@ message DefaultRouteStatus {
   string type = 2;
   bool active = 3;
   string reason = 4;
+  bool kill_switch = 5;
+  string kill_switch_error = 6;
 }
 
 message RuntimeStats {

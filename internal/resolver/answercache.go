@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"container/list"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,11 @@ type answerCache struct {
 	mu      sync.Mutex
 	entries map[string]*cachedAnswer
 	max     int
+	order   list.List // most recently used first
 }
 
 type cachedAnswer struct {
+	order    *list.Element
 	wire     []byte
 	storedAt time.Time
 	ttl      time.Duration
@@ -33,49 +36,72 @@ func newAnswerCache(max int) *answerCache {
 	return &answerCache{entries: make(map[string]*cachedAnswer), max: max}
 }
 
-func cacheKey(q dns.Question) string {
-	return strings.ToLower(q.Name) + "|" + dns.Type(q.Qtype).String() + "|" + dns.Class(q.Qclass).String()
+func cacheKey(m *dns.Msg) string {
+	q := m.Question[0]
+	var flags byte
+	if m.RecursionDesired {
+		flags |= 1
+	}
+	if m.CheckingDisabled {
+		flags |= 2
+	}
+	if m.AuthenticatedData {
+		flags |= 4
+	}
+	if opt := m.IsEdns0(); opt != nil {
+		flags |= 8
+		if opt.Do() {
+			flags |= 16
+		}
+	}
+	return strings.ToLower(q.Name) + string([]byte{byte(q.Qtype >> 8), byte(q.Qtype), byte(q.Qclass >> 8), byte(q.Qclass), flags})
 }
 
-func (c *answerCache) get(req *dns.Msg) *dns.Msg {
-	if len(req.Question) != 1 {
-		return nil
-	}
-	key := cacheKey(req.Question[0])
-
+func (c *answerCache) get(key string, req *dns.Msg) *dns.Msg {
 	c.mu.Lock()
-	e, ok := c.entries[key]
-	if !ok {
+	e := c.entries[key]
+	if e == nil {
 		c.mu.Unlock()
 		return nil
 	}
 	elapsed := time.Since(e.storedAt)
 	if elapsed >= e.ttl {
-		delete(c.entries, key)
+		c.removeLocked(key)
 		c.mu.Unlock()
 		return nil
 	}
+	c.order.MoveToFront(e.order)
 	wire := e.wire
 	c.mu.Unlock()
 
 	resp := new(dns.Msg)
 	if err := resp.Unpack(wire); err != nil {
 		c.mu.Lock()
-		delete(c.entries, key)
+		if c.entries[key] == e {
+			c.removeLocked(key)
+		}
 		c.mu.Unlock()
 		return nil
 	}
-	decrementTTL(resp, uint32(elapsed.Seconds()))
+	decrementTTL(resp, uint32(elapsed/time.Second))
 	resp.Id = req.Id
 	resp.Question = req.Question
 	return resp
 }
 
-func (c *answerCache) put(resp *dns.Msg) {
-	if len(resp.Question) != 1 {
+func (c *answerCache) store(key string, resp *dns.Msg, custom bool) {
+	if resp.Truncated {
 		return
 	}
 	ttl := cacheableTTL(resp)
+	if custom {
+		// Split DNS may change when a tunnel reconnects. Only cache
+		// positive replies briefly, never a private zone's negative answer.
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
+			return
+		}
+		ttl = min(ttl, 30)
+	}
 	if ttl == 0 {
 		return
 	}
@@ -83,31 +109,24 @@ func (c *answerCache) put(resp *dns.Msg) {
 	if err != nil {
 		return
 	}
-
+	e := &cachedAnswer{wire: wire, storedAt: time.Now(), ttl: time.Duration(ttl) * time.Second}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) >= c.max {
-		c.evictLocked()
+	if old := c.entries[key]; old != nil {
+		e.order = old.order
+		c.order.MoveToFront(e.order)
+	} else {
+		if len(c.entries) >= c.max {
+			c.removeLocked(c.order.Back().Value.(string))
+		}
+		e.order = c.order.PushFront(key)
 	}
-	c.entries[cacheKey(resp.Question[0])] = &cachedAnswer{
-		wire:     wire,
-		storedAt: time.Now(),
-		ttl:      time.Duration(ttl) * time.Second,
-	}
+	c.entries[key] = e
 }
 
-func (c *answerCache) evictLocked() {
-	now := time.Now()
-	for k, e := range c.entries {
-		if now.Sub(e.storedAt) >= e.ttl {
-			delete(c.entries, k)
-			return
-		}
-	}
-	for k := range c.entries {
-		delete(c.entries, k)
-		return
-	}
+func (c *answerCache) removeLocked(key string) {
+	c.order.Remove(c.entries[key].order)
+	delete(c.entries, key)
 }
 
 func cacheableTTL(m *dns.Msg) uint32 {
@@ -149,6 +168,9 @@ func minAnswerTTL(m *dns.Msg) uint32 {
 	var min uint32
 	for _, rr := range m.Answer {
 		t := rr.Header().Ttl
+		if t == 0 {
+			return 0
+		}
 		if min == 0 || t < min {
 			min = t
 		}

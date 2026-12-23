@@ -3,6 +3,7 @@ package resolver
 import (
 	"crypto/tls"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,8 +66,9 @@ func NewUpstream(cfg conf.UpstreamConfig) *Upstream {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	r.httpClient = &http.Client{
-		Timeout:   secs(cfg.HTTPTimeout),
-		Transport: transport,
+		Timeout:       secs(cfg.HTTPTimeout),
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
 	r.wg.Add(1)
@@ -96,11 +98,19 @@ type ServerStat struct {
 	LastLatency time.Duration
 }
 
+func (s *upstreamState) displayName() string {
+	u, err := url.Parse(s.server)
+	if err != nil || u.Host == "" {
+		return "DoH"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 func (r *Upstream) ServerStats() []ServerStat {
 	out := make([]ServerStat, 0, len(r.servers))
 	for _, s := range r.servers {
 		out = append(out, ServerStat{
-			Server:      s.server,
+			Server:      s.displayName(),
 			Successes:   s.successes.Load(),
 			Failures:    s.failures.Load(),
 			LastLatency: time.Duration(s.lastLatency.Load()),

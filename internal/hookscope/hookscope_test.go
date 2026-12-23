@@ -66,3 +66,11 @@ func TestNonInterfaceScopeHasEmptyInterface(t *testing.T) {
 		t.Fatalf("family/table lost: %q/%q", in.Family, in.Table)
 	}
 }
+
+func TestFilterHook(t *testing.T) {
+	out := AppendOutgoingContext(context.Background(), Scope{Family: FamilyIPv6, Table: TableFilter})
+	in := FromIncomingContext(incomingFromOutgoing(out))
+	if in.Table != TableFilter || in.RestoreIPv4() || !in.RestoreIPv6() {
+		t.Fatalf("filter hook lost: %+v", in)
+	}
+}

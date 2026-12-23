@@ -61,8 +61,15 @@ func (i *IptablesManager) SetDefaultTarget(kind vpnkind.Kind, ipsetName string) 
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	prev := i.defaultTarget
 	i.defaultTarget = &defaultTarget{kind: kind, ipsetName: ipsetName}
+	if err := i.syncGuardLocked(true); err != nil {
+		i.defaultTarget = prev
+		i.updateGuardLocked()
+		return nil, err
+	}
 	i.ensureDefaultLocked()
+	i.notifyDefaultLocked()
 
 	var warnings []string
 	if ctdir, conclusive := i.ctdirSupportedLocked(familyV4); conclusive && !ctdir {
@@ -71,11 +78,31 @@ func (i *IptablesManager) SetDefaultTarget(kind vpnkind.Kind, ipsetName string) 
 	return warnings, i.defaultErr
 }
 
-func (i *IptablesManager) ClearDefaultTarget() {
+func (i *IptablesManager) ClearDefaultTarget() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	prev := i.defaultTarget
 	i.defaultTarget = nil
 	i.ensureDefaultLocked()
+	if err := i.syncGuardLocked(false); err != nil {
+		i.defaultTarget = prev
+		i.updateGuardLocked()
+		i.ensureDefaultLocked()
+		return err
+	}
+	i.notifyDefaultLocked()
+	return nil
+}
+
+// While the kill switch is on, keep filtering DNS even if a target is
+// stopped, pending or being rebuilt after a netfilter flush.
+func (i *IptablesManager) notifyDefaultLocked() {
+	if i.defaultObserver != nil {
+		// With IPv6 routing off the guard also blocks external IPv6 in
+		// split mode. Avoid sending clients to an unusable address.
+		blockV6 := !i.ipv6Enabled && i.guard.enabled && len(i.guard.sets) > 0
+		i.defaultObserver(i.defaultV4.key != "" || (i.guard.enabled && i.defaultTarget != nil) || blockV6)
+	}
 }
 
 func (i *IptablesManager) DefaultRouteApplied() bool {
@@ -87,6 +114,9 @@ func (i *IptablesManager) DefaultRouteApplied() bool {
 func (i *IptablesManager) DefaultRouteError() string {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.guard.err != nil {
+		return i.guard.err.Error()
+	}
 	if i.defaultErr == nil {
 		return ""
 	}
@@ -137,15 +167,18 @@ func (i *IptablesManager) ensureDefaultFamilyLocked(fam defaultFamily) {
 		i.setAppliedLocked(fam, spec.table, spec.key)
 		logx.Infof("default route applied (%s table=%s)", fam.f.iptablesCmd, spec.table)
 	}
-	i.placeDefaultJump(fam.f, spec.table)
-	i.setDefaultErrLocked(fam.f, nil)
+	err = i.placeDefaultJump(fam.f, spec.table)
+	if err != nil {
+		i.setAppliedLocked(fam, spec.table, "")
+	}
+	i.setDefaultErrLocked(fam.f, err)
 }
 
 func (i *IptablesManager) setAppliedLocked(fam defaultFamily, table, key string) {
 	was := fam.applied.key != ""
 	*fam.applied = defaultApplied{table: table, key: key}
 	if fam.f.iptablesCmd == familyV4.iptablesCmd && i.defaultObserver != nil && was != (key != "") {
-		i.defaultObserver(key != "")
+		i.notifyDefaultLocked()
 	}
 }
 
@@ -347,14 +380,15 @@ func defaultRedirectRules(ifaces, exceptions []string, port int) []string {
 }
 
 func (i *IptablesManager) buildDefaultChain(f ipFamily, spec defaultSpec) error {
-	if err := ensureChain(f.iptablesCmd, spec.table, chainDefault); err != nil {
-		return err
-	}
 	var err error
 	delay := 100 * time.Millisecond
 	for attempt := 0; attempt < runRetryAttempts; attempt++ {
-		tryRun(f.iptablesCmd, "-t", spec.table, "-F", chainDefault)
 		b := newBatch(f.iptablesCmd, spec.table)
+		b.Add(":" + chainDefault + " - [0:0]")
+		if i.hasExclude {
+			name, _ := directSet(f)
+			b.Add("-A " + chainDefault + " -m set --match-set " + name + " dst -j RETURN")
+		}
 		for _, rule := range spec.rules {
 			b.Add(rule)
 		}
@@ -369,13 +403,12 @@ func (i *IptablesManager) buildDefaultChain(f ipFamily, spec defaultSpec) error 
 	return err
 }
 
-func (i *IptablesManager) placeDefaultJump(f ipFamily, table string) {
+func (i *IptablesManager) placeDefaultJump(f ipFamily, table string) error {
 	counts := chainRuleCounts(f.iptablesCmd, table, chainPrerouting)
 	for _, iface := range i.lanIfaces {
 		had := counts[preroutingJumpSpec(chainDefault, iface)]
 		if err := runWithRetry(f.iptablesCmd, "-t", table, "-A", chainPrerouting, "-i", iface, "-j", chainDefault); err != nil {
-			logx.Warnf("default route jump on %s: %v", iface, err)
-			continue
+			return fmt.Errorf("default route jump on %s: %w", iface, err)
 		}
 		for n := 0; n < had; n++ {
 			if err := runWithRetry(f.iptablesCmd, "-t", table, "-D", chainPrerouting, "-i", iface, "-j", chainDefault); err != nil {
@@ -385,7 +418,7 @@ func (i *IptablesManager) placeDefaultJump(f ipFamily, table string) {
 		}
 	}
 	if table != tableMangle || !i.tproxyEnabled {
-		return
+		return nil
 	}
 	existing := make(map[string]bool, len(counts))
 	for rule, n := range counts {
@@ -398,6 +431,7 @@ func (i *IptablesManager) placeDefaultJump(f ipFamily, table string) {
 		}
 	}
 	ensureUDPSocketDivert(f, existing, udpIfaces)
+	return nil
 }
 
 func (i *IptablesManager) removeDefaultLocked(fam defaultFamily) {

@@ -32,7 +32,7 @@ write_netfilter_hook() {
 	emit_log_block "netfilter" "$1"
 	cat >> "$1" <<EOF
 case "\${table}" in
-  nat|mangle)
+  nat|mangle|filter)
     case "\${type}" in
       iptables)
         $BIN --unix $SOCK --family ipv4 --table "\${table}" >/dev/null 2>&1 &

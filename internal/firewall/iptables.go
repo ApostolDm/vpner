@@ -62,6 +62,8 @@ var (
 )
 
 type IptablesManager struct {
+	guard           forwardGuard
+	hasExclude      bool
 	mu              sync.Mutex
 	routingV4       map[string]vpnRoutingInfo
 	routingV6       map[string]vpnRoutingInfo

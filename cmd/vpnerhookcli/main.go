@@ -31,7 +31,7 @@ func main() {
 	flag.StringVar(&unixPath, "unix", "", "vpnerd unix socket")
 	flag.StringVar(&password, "password", "", "password for vpnerd")
 	flag.StringVar(&family, "family", "", "iptables family to restore (v4/v6)")
-	flag.StringVar(&table, "table", "", "iptables table that was flushed (nat/mangle)")
+	flag.StringVar(&table, "table", "", "iptables table that was flushed (nat/mangle/filter)")
 	flag.StringVar(&iface, "iface", "", "NDM interface id for an interface state event (e.g. OpenVPN0)")
 	flag.StringVar(&sysname, "sysname", "", "kernel netdev for the interface event (e.g. ovpn_br0)")
 	flag.StringVar(&event, "event", "", "interface state: up or down")

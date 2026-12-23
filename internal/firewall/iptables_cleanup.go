@@ -30,7 +30,7 @@ func (i *IptablesManager) cleanupOldIPRulesAndRoutes(f ipFamily) {
 	scanner := bufio.NewScanner(strings.NewReader(string(out)))
 	for scanner.Scan() {
 		fwmark, tableID, ok := parseFwmarkRule(scanner.Text())
-		if !ok || fwmark != tableID || fwmark < 100 || fwmark > 0xFFF+100 || seen[fwmark] {
+		if !ok || fwmark != tableID || fwmark < markTableMin || fwmark > markTableMax || fwmark == tproxyTableID || seen[fwmark] {
 			continue
 		}
 		seen[fwmark] = true
@@ -50,7 +50,10 @@ func parseFwmarkRule(line string) (fwmark, tableID int, ok bool) {
 		}
 		switch p {
 		case "fwmark":
-			value, _, _ := strings.Cut(parts[idx+1], "/")
+			value, mask, masked := strings.Cut(parts[idx+1], "/")
+			if masked && mask != "0xffffffff" && mask != "4294967295" {
+				return 0, 0, false
+			}
 			n, err := strconv.ParseInt(value, 0, 32)
 			if err != nil {
 				return 0, 0, false

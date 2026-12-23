@@ -30,6 +30,9 @@ func IpsetName6FromBase(base string) (string, error) {
 }
 
 func validateIpsetName(name string) (string, error) {
+	if !validIfaceRe.MatchString(name) {
+		return "", fmt.Errorf("invalid ipset name: %q", name)
+	}
 	if len(name) > maxIpsetNameLen {
 		return "", fmt.Errorf("ipset name is too long (%d > %d): %s", len(name), maxIpsetNameLen, name)
 	}

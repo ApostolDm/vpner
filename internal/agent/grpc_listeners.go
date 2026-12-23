@@ -221,8 +221,11 @@ func checkAuth(ctx context.Context, expected string) bool {
 }
 
 func serverTLSCreds(network string, cfg *conf.GRPCTLSConfig) (credentials.TransportCredentials, error) {
-	if network != "tcp" || cfg == nil || cfg.Cert == "" || cfg.Key == "" {
+	if network != "tcp" || cfg == nil || *cfg == (conf.GRPCTLSConfig{}) {
 		return nil, nil
+	}
+	if cfg.Cert == "" || cfg.Key == "" {
+		return nil, fmt.Errorf("grpc.tcp.tls requires both cert and key")
 	}
 	cert, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
 	if err != nil {

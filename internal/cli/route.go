@@ -62,6 +62,9 @@ func routeStatusCmd() *cobra.Command {
 					return errors.New("vpnerd is too old for route commands; update it (vpnerctl update --apply)")
 				}
 				fmt.Println(formatDefaultRoute(resp.DefaultRoute))
+				if resp.DefaultRoute.KillSwitchError != "" {
+					return errors.New("kill switch check failed")
+				}
 				if d := resp.DefaultRoute; d.ChainName != "" && !d.Active {
 					return errors.New("default route is inactive")
 				}
@@ -89,6 +92,20 @@ func routeError(err error) error {
 }
 
 func formatDefaultRoute(d *grpcpb.DefaultRouteStatus) string {
+	line := formatRouteTarget(d)
+	if d == nil {
+		return line
+	}
+	if d.KillSwitchError != "" {
+		return line + "\nkill switch: ERROR: " + d.KillSwitchError
+	}
+	if d.KillSwitch {
+		return line + "\nkill switch: enabled"
+	}
+	return line + "\nkill switch: off"
+}
+
+func formatRouteTarget(d *grpcpb.DefaultRouteStatus) string {
 	switch {
 	case d == nil:
 		return "route: n/a (vpnerd is too old)"
