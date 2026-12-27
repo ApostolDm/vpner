@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/ApostolDmitry/vpner/internal/logx"
 )
@@ -41,19 +42,18 @@ func NewInterfaceManager(outputFile string) *Manager {
 	}
 }
 
-func (m *Manager) AddInterface(id string) error {
-	interfaceMap, err := m.FetchInterfaces()
+func (m *Manager) AddInterface(ctx context.Context, id string) error {
+	interfaceMap, err := m.FetchInterfaces(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to fetch interfaces: %w", err)
+		return err
 	}
 	iface, exists := interfaceMap[id]
 	if !exists {
 		return fmt.Errorf("interface %s not found", id)
 	}
-	return m.addTrackedInterface(id, iface)
-}
-
-func (m *Manager) addTrackedInterface(id string, iface Interface) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := m.store.Add(id, iface); err != nil {
 		return err
 	}
@@ -82,12 +82,18 @@ func (m *Manager) LookupTracked(name string) (Interface, bool) {
 }
 
 func (m *Manager) SystemNameResolver() func(id string) (string, error) {
-	var fetched map[string]Interface
-	var fetchErr error
-	fetchDone := false
-
+	// A restore pass gets one consistent view. The next pass picks up
+	// manual edits and new router addresses. Skip both reads if unused.
+	tracked := sync.OnceValues(m.store.Load)
+	live := sync.OnceValues(func() (map[string]Interface, error) {
+		return m.FetchInterfaces(context.Background())
+	})
 	return func(id string) (string, error) {
-		iface, ok := m.store.LookupInterface(id)
+		cfg, err := tracked()
+		if err != nil {
+			return "", err
+		}
+		iface, ok := cfg.Interfaces[id]
 		if !ok {
 			return "", fmt.Errorf("interface %s is not tracked", id)
 		}
@@ -95,10 +101,7 @@ func (m *Manager) SystemNameResolver() func(id string) (string, error) {
 			return iface.SystemName, nil
 		}
 
-		if !fetchDone {
-			fetched, fetchErr = m.FetchInterfaces()
-			fetchDone = true
-		}
+		fetched, fetchErr := live()
 		if fetchErr != nil {
 			return "", fmt.Errorf("interface %s: router API unavailable: %w", id, fetchErr)
 		}
@@ -109,7 +112,9 @@ func (m *Manager) SystemNameResolver() func(id string) (string, error) {
 		if current.Address == "" {
 			return "", fmt.Errorf("interface %s: %w", id, ErrInterfaceDown)
 		}
-
+		if current.SystemName != "" {
+			return current.SystemName, nil
+		}
 		name, err := findInterfaceByIP(current.Address)
 		if err != nil {
 			return "", fmt.Errorf("interface %s: %w", id, err)
@@ -118,6 +123,6 @@ func (m *Manager) SystemNameResolver() func(id string) (string, error) {
 	}
 }
 
-func (m *Manager) FetchInterfaces() (map[string]Interface, error) {
-	return m.router.FetchInterfaces(context.Background())
+func (m *Manager) FetchInterfaces(ctx context.Context) (map[string]Interface, error) {
+	return m.router.FetchInterfaces(ctx)
 }

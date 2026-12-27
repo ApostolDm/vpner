@@ -7,22 +7,9 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/ApostolDmitry/vpner/internal/atomicfile"
 	"gopkg.in/yaml.v3"
 )
-
-func ensureFile(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return fmt.Errorf("create dir for %s: %w", path, err)
-	}
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		file, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE, 0644)
-		if err != nil {
-			return fmt.Errorf("create file %s: %w", path, err)
-		}
-		_ = file.Close()
-	}
-	return nil
-}
 
 type trackedStore struct {
 	outputFile string
@@ -34,18 +21,9 @@ func newTrackedStore(outputFile string) *trackedStore {
 }
 
 func (s *trackedStore) Load() (*VPNInterfaces, error) {
-	if err := ensureFile(s.outputFile); err != nil {
-		return nil, err
-	}
-
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	cfg, err := s.readLocked()
-	if err != nil {
-		return nil, err
-	}
-	return cloneVPNInterfaces(cfg), nil
+	return readInterfaces(s.outputFile)
 }
 
 func (s *trackedStore) Add(id string, iface Interface) error {
@@ -74,10 +52,7 @@ func (s *trackedStore) LookupType(name string) (string, bool) {
 }
 
 func (s *trackedStore) LookupInterface(name string) (Interface, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	cfg, err := s.readLocked()
+	cfg, err := s.Load()
 	if err != nil {
 		return Interface{}, false
 	}
@@ -86,68 +61,79 @@ func (s *trackedStore) LookupInterface(name string) (Interface, bool) {
 }
 
 func (s *trackedStore) modify(fn func(map[string]Interface) error) error {
-	if err := ensureFile(s.outputFile); err != nil {
-		return err
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cfg, err := s.readLocked()
+	path, err := interfaceWritePath(s.outputFile)
+	if err != nil {
+		return err
+	}
+	cfg, err := readInterfaces(path)
 	if err != nil {
 		return err
 	}
 	if err := fn(cfg.Interfaces); err != nil {
 		return err
 	}
-	return s.writeLocked(cfg)
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("encode interfaces: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return atomicfile.Write(path, data, 0600)
 }
 
-func (s *trackedStore) readLocked() (*VPNInterfaces, error) {
-	file, err := os.Open(s.outputFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return &VPNInterfaces{Interfaces: make(map[string]Interface)}, nil
+// Follow the final component before replacing the file. The administrator
+// may have linked a new store before the first interface has been added.
+func interfaceWritePath(path string) (string, error) {
+	for range 40 {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) || (err == nil && info.Mode()&os.ModeSymlink == 0) {
+			return path, nil
 		}
-		return nil, fmt.Errorf("failed to open file: %v", err)
+		if err != nil {
+			return "", err
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			dir, _ := filepath.Split(path)
+			target = dir + target
+		}
+		// Resolve the directory before cleaning ".." across another link.
+		dir, file := filepath.Split(target)
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(dir, file)
 	}
-	defer file.Close()
-
-	var vpnInterfaces VPNInterfaces
-	decoder := yaml.NewDecoder(file)
-	err = decoder.Decode(&vpnInterfaces)
-	if err != nil && err != io.EOF {
-		return nil, fmt.Errorf("failed to parse YAML file: %v", err)
-	}
-	if vpnInterfaces.Interfaces == nil {
-		vpnInterfaces.Interfaces = make(map[string]Interface)
-	}
-	return &vpnInterfaces, nil
+	return "", fmt.Errorf("too many symlinks resolving %s", path)
 }
 
-func (s *trackedStore) writeLocked(vpnInterfaces *VPNInterfaces) error {
-	file, err := os.OpenFile(s.outputFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+func readInterfaces(path string) (*VPNInterfaces, error) {
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return &VPNInterfaces{Interfaces: make(map[string]Interface)}, nil
+	}
 	if err != nil {
-		return fmt.Errorf("failed to open file for writing: %v", err)
+		return nil, fmt.Errorf("read interfaces: %w", err)
 	}
 	defer file.Close()
-
-	encoder := yaml.NewEncoder(file)
-	defer encoder.Close()
-
-	if err := encoder.Encode(vpnInterfaces); err != nil {
-		return fmt.Errorf("failed to write YAML data: %v", err)
+	var cfg VPNInterfaces
+	dec := yaml.NewDecoder(file)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	return nil
-}
-
-func cloneVPNInterfaces(src *VPNInterfaces) *VPNInterfaces {
-	if src == nil {
-		return &VPNInterfaces{Interfaces: make(map[string]Interface)}
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		return nil, fmt.Errorf("expected a single YAML document in %s", path)
 	}
-	out := &VPNInterfaces{Interfaces: make(map[string]Interface, len(src.Interfaces))}
-	for id, iface := range src.Interfaces {
-		out.Interfaces[id] = iface
+	if cfg.Interfaces == nil {
+		cfg.Interfaces = make(map[string]Interface)
 	}
-	return out
+	return &cfg, nil
 }

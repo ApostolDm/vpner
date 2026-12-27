@@ -24,34 +24,40 @@ func newRouterClient(client *http.Client) *routerClient {
 	return &routerClient{httpClient: client}
 }
 
-func (c *routerClient) doRequest(ctx context.Context, method, url string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+func (c *routerClient) FetchInterfaces(ctx context.Context) (map[string]Interface, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, interfaceStatusURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	return c.httpClient.Do(req)
-}
-
-func (c *routerClient) FetchInterfaces(ctx context.Context) (map[string]Interface, error) {
-	resp, err := c.doRequest(ctx, http.MethodGet, interfaceStatusURL, nil)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch interfaces: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch interfaces: HTTP %s", resp.Status)
+	}
 
 	var interfacesMap map[string]Interface
-	if err := json.NewDecoder(resp.Body).Decode(&interfacesMap); err != nil {
+	dec := json.NewDecoder(resp.Body)
+	if err := dec.Decode(&interfacesMap); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal interface JSON: %w", err)
 	}
+	// Only a complete response can be used to mark missing interfaces down.
+	if interfacesMap == nil {
+		return nil, fmt.Errorf("router returned a null interface list")
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("read end of interface JSON: %w", err)
+		}
+		return nil, fmt.Errorf("router returned multiple interface lists")
+	}
 
-	interfacesFiltered := make(map[string]Interface)
 	for id, iface := range interfacesMap {
-		if vpnkind.IsRouterManaged(iface.Type) {
-			interfacesFiltered[id] = iface
+		if !vpnkind.IsRouterManaged(iface.Type) {
+			delete(interfacesMap, id)
 		}
 	}
-	return interfacesFiltered, nil
+	return interfacesMap, nil
 }
