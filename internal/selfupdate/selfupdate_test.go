@@ -17,7 +17,12 @@ func TestCompareVersions(t *testing.T) {
 		{"v1.0.1-RC", "v1.0.0", 1}, // RC of newer > older release
 		{"v1.0.1-RC", "v1.0.1-RC", 0},
 		{"v0.1.10", "v0.1.2", 1}, // numeric, not lexical
-		{"dev", "v1.0.0", -1},    // unparseable current -> older
+		{"v1.0.0+build.10", "v1.0.0", 0},
+		{"v1.0.0-rc.10", "v1.0.0-RC.9", 1},
+		{"v1.0.0-rc.1+build", "v1.0.0-rc.1", 0},
+		{"v1.0.0-rc.1", "v1.0.0-rc.1.1", -1},
+		{"v1.0.0-1", "v1.0.0-alpha", -1},
+		{"dev", "v1.0.0", -1}, // unparseable current -> older
 		{"v1.0.0", "dev", 1},
 	}
 	for _, c := range cases {
@@ -46,6 +51,16 @@ func TestPickLatest(t *testing.T) {
 	withPre, ok := PickLatest(releases, true)
 	if !ok || withPre.TagName != "v1.0.1-RC" {
 		t.Fatalf("prerelease latest = %q (ok=%v), want v1.0.1-RC", withPre.TagName, ok)
+	}
+}
+
+func TestReleaseCandidateWithoutGitHubFlag(t *testing.T) {
+	releases := []Release{{TagName: "v1.0.1-RC"}, {TagName: "v1.0.0"}}
+	if r, ok := PickLatest(releases, false); !ok || r.TagName != "v1.0.0" {
+		t.Errorf("selected prerelease as stable: %+v", r)
+	}
+	if r, ok := PickLatest(releases, true); !ok || r.TagName != "v1.0.1-RC" || !r.Prerelease {
+		t.Errorf("missing prerelease marker: %+v", r)
 	}
 }
 

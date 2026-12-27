@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/ApostolDmitry/vpner/internal/atomicfile"
 	"github.com/ApostolDmitry/vpner/internal/buildinfo"
 	"github.com/ApostolDmitry/vpner/internal/selfupdate"
 )
@@ -47,7 +46,7 @@ func updateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Minute)
 			defer cancel()
 
 			client := &http.Client{Timeout: 60 * time.Second}
@@ -120,7 +119,7 @@ func updatePackage(dir, variant string) (name string, bundled bool, err error) {
 }
 
 func applyUpdate(ctx context.Context, client *http.Client, rel selfupdate.Release, pkgName string, preferKN, withCLI, force, doBackup bool) error {
-	archTags := detectArchTags()
+	archTags := detectArchTags(ctx)
 	if len(archTags) == 0 {
 		return fmt.Errorf("could not detect the opkg architecture; run this on the router (needs opkg)")
 	}
@@ -142,12 +141,15 @@ func applyUpdate(ctx context.Context, client *http.Client, rel selfupdate.Releas
 		}
 	}
 
-	ipkPath := filepath.Join(os.TempDir(), asset.Name)
-	fmt.Printf("Downloading %s (%s)...\n", asset.Name, humanBytes(uint64(asset.Size)))
-	if err := downloadVerify(ctx, client, asset, ipkPath); err != nil {
+	work, err := os.MkdirTemp("", "vpner-update-*")
+	if err != nil {
 		return err
 	}
-	defer os.Remove(ipkPath)
+	defer os.RemoveAll(work)
+	ipkPath := filepath.Join(work, "vpnerd.ipk")
+	if err := downloadVerify(ctx, client, asset, ipkPath, 0600); err != nil {
+		return err
+	}
 
 	fmt.Println("Installing package via opkg...")
 	opkgArgs := []string{"install"}
@@ -189,37 +191,42 @@ func updateCLIBinary(ctx context.Context, client *http.Client, rel selfupdate.Re
 	if strings.HasPrefix(filepath.Base(self), "vpnerd") {
 		return fmt.Errorf("cannot replace the shared daemon with a standalone client")
 	}
-	tmp := self + ".new"
-	fmt.Printf("Downloading %s (%s)...\n", asset.Name, humanBytes(uint64(asset.Size)))
-	if err := downloadVerify(ctx, client, asset, tmp); err != nil {
+	if err := downloadVerify(ctx, client, asset, self, 0755); err != nil {
 		return err
-	}
-	if err := os.Chmod(tmp, 0755); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, self); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("replace %s: %w", self, err)
 	}
 	fmt.Printf("Replaced %s\n", self)
 	return nil
 }
 
 func backupConfigs(stateDir string) (string, error) {
-	matches, err := filepath.Glob(filepath.Join(stateDir, "*.yaml"))
+	// Xray stores each profile in two JSON files and migrates older YAML
+	// profiles on startup. Include both formats before installing a release.
+	var files []string
+	for _, subdir := range []string{"", "xray"} {
+		entries, err := os.ReadDir(filepath.Join(stateDir, subdir))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		for _, entry := range entries {
+			ext := filepath.Ext(entry.Name())
+			if ext == ".yaml" || (subdir == "xray" && ext == ".json") {
+				files = append(files, filepath.Join(subdir, entry.Name()))
+			}
+		}
+	}
+	if len(files) == 0 {
+		return "", nil
+	}
+	dest, err := os.MkdirTemp(stateDir, "backup-"+time.Now().Format("20060102-150405")+"-*")
 	if err != nil {
 		return "", err
 	}
-	if len(matches) == 0 {
-		return "", nil
-	}
-	dest := filepath.Join(stateDir, "backup-"+time.Now().Format("20060102-150405"))
-	if err := os.MkdirAll(dest, 0700); err != nil {
-		return "", err
-	}
-	for _, src := range matches {
-		if err := copyFile(src, filepath.Join(dest, filepath.Base(src))); err != nil {
+	for _, rel := range files {
+		if err := copyFile(filepath.Join(stateDir, rel), filepath.Join(dest, rel)); err != nil {
+			os.RemoveAll(dest)
 			return "", err
 		}
 	}
@@ -227,79 +234,41 @@ func backupConfigs(stateDir string) (string, error) {
 }
 
 func copyFile(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	info, err := in.Stat()
-	if err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
-	if err != nil {
+	return atomicfile.Replace(dst, 0600, func(w io.Writer) error {
+		_, err := io.Copy(w, in)
 		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	})
 }
 
-func detectArchTags() []string {
-	out, err := exec.Command("opkg", "print-architecture").Output()
+func detectArchTags(ctx context.Context) []string {
+	out, err := exec.CommandContext(ctx, "opkg", "print-architecture").Output()
 	if err != nil {
 		return nil
 	}
 	return selfupdate.ParseOpkgArchitectures(string(out))
 }
 
-func downloadVerify(ctx context.Context, client *http.Client, asset selfupdate.Asset, dest string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.DownloadURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", "vpner-updater")
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", asset.Name, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s: HTTP %s", asset.Name, resp.Status)
-	}
-
-	tmp := dest + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return err
-	}
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-
-	if want, ok := strings.CutPrefix(asset.Digest, "sha256:"); ok && want != "" {
-		got := hex.EncodeToString(h.Sum(nil))
-		if !strings.EqualFold(want, got) {
-			os.Remove(tmp)
-			return fmt.Errorf("checksum mismatch for %s: expected %s, got %s", asset.Name, want, got)
-		}
-	}
-
-	if err := os.Rename(tmp, dest); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+func downloadVerify(ctx context.Context, client *http.Client, asset selfupdate.Asset, dest string, mode os.FileMode) error {
+	fmt.Printf("Downloading %s (%s)...\n", asset.Name, humanBytes(uint64(max(0, asset.Size))))
+	return atomicfile.Replace(dest, mode, func(w io.Writer) error {
+		return asset.Download(ctx, client, w)
+	})
 }
 
 func restartService(ctx context.Context) {

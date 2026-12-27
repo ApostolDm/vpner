@@ -1,7 +1,10 @@
 package selfupdate
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +31,47 @@ type Asset struct {
 	DownloadURL string `json:"browser_download_url"`
 	Size        int64  `json:"size"`
 	Digest      string `json:"digest"`
+}
+
+// Download streams an asset to an unpublished destination. Reject incomplete
+// responses even on older releases where GitHub did not supply a digest.
+func (a Asset) Download(ctx context.Context, client *http.Client, dst io.Writer) error {
+	if a.Size <= 0 {
+		return fmt.Errorf("invalid asset size for %s", a.Name)
+	}
+	want, hasSHA256 := strings.CutPrefix(a.Digest, "sha256:")
+	if a.Digest != "" && (!hasSHA256 || len(want) != sha256.Size*2) {
+		return fmt.Errorf("invalid or unsupported digest for %s", a.Name)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.DownloadURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "vpner-updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", a.Name, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download %s: HTTP %s", a.Name, resp.Status)
+	}
+
+	h := sha256.New()
+	if hasSHA256 {
+		dst = io.MultiWriter(dst, h)
+	}
+	n, err := io.Copy(dst, io.LimitReader(resp.Body, a.Size+1))
+	if err != nil {
+		return fmt.Errorf("download %s: %w", a.Name, err)
+	}
+	if n != a.Size {
+		return fmt.Errorf("size mismatch for %s: expected %d bytes, received %d", a.Name, a.Size, n)
+	}
+	if hasSHA256 && !strings.EqualFold(want, hex.EncodeToString(h.Sum(nil))) {
+		return fmt.Errorf("checksum mismatch for %s", a.Name)
+	}
+	return nil
 }
 
 func FetchReleases(ctx context.Context, client *http.Client, repo string) ([]Release, error) {
@@ -69,6 +113,11 @@ func PickLatest(releases []Release, includePrerelease bool) (Release, bool) {
 	for _, r := range releases {
 		if r.Draft {
 			continue
+		}
+		// Tagged RC builds may be published without GitHub's prerelease
+		// checkbox. Keep either kind out of the stable update channel.
+		if _, pre, ok := parseVersion(r.TagName); ok && pre != "" {
+			r.Prerelease = true
 		}
 		if r.Prerelease && !includePrerelease {
 			continue
@@ -142,10 +191,7 @@ func CompareVersions(a, b string) int {
 			y = nb[i]
 		}
 		if x != y {
-			if x > y {
-				return 1
-			}
-			return -1
+			return cmp.Compare(x, y)
 		}
 	}
 
@@ -157,8 +203,38 @@ func CompareVersions(a, b string) int {
 	case preb == "":
 		return -1
 	default:
-		return strings.Compare(strings.ToLower(prea), strings.ToLower(preb))
+		return comparePrerelease(prea, preb)
 	}
+}
+
+// Compare numeric identifiers by value so rc.10 follows rc.9. Keep
+// accepting the mixed-case release tags used by earlier builds.
+func comparePrerelease(a, b string) int {
+	left, right := strings.Split(strings.ToLower(a), "."), strings.Split(strings.ToLower(b), ".")
+	for i := range min(len(left), len(right)) {
+		x, y := left[i], right[i]
+		if x == y {
+			continue
+		}
+		xn := x != "" && strings.Trim(x, "0123456789") == ""
+		yn := y != "" && strings.Trim(y, "0123456789") == ""
+		switch {
+		case xn && yn:
+			x, y = strings.TrimLeft(x, "0"), strings.TrimLeft(y, "0")
+			if len(x) != len(y) {
+				return cmp.Compare(len(x), len(y))
+			}
+			if x == y {
+				continue
+			}
+		case xn:
+			return -1
+		case yn:
+			return 1
+		}
+		return strings.Compare(x, y)
+	}
+	return cmp.Compare(len(left), len(right))
 }
 
 func parseVersion(v string) (nums []int, pre string, ok bool) {
@@ -168,11 +244,8 @@ func parseVersion(v string) (nums []int, pre string, ok bool) {
 	if v == "" {
 		return nil, "", false
 	}
-	core := v
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		core = v[:idx]
-		pre = strings.TrimLeft(v[idx:], "-+")
-	}
+	v, _, _ = strings.Cut(v, "+")
+	core, pre, _ := strings.Cut(v, "-")
 	for _, part := range strings.Split(core, ".") {
 		n, err := strconv.Atoi(strings.TrimSpace(part))
 		if err != nil {
