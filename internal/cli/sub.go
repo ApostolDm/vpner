@@ -8,19 +8,40 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const subMaxBody = 4 << 20
 
+// Omission imports all nodes. A supplied index is always a positive
+// decimal number, including zero-padded values such as 010.
+type linkIndex int
+
+func (i *linkIndex) Set(raw string) error {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return fmt.Errorf("--index must be a positive decimal integer")
+	}
+	*i = linkIndex(n)
+	return nil
+}
+
+func (i linkIndex) String() string { return strconv.Itoa(int(i)) }
+func (linkIndex) Type() string     { return "int" }
+
 type linkSource struct {
 	file     string
-	index    int
+	index    linkIndex
 	insecure bool
 }
 
 func (s linkSource) resolve(args []string) ([]string, error) {
+	if s.index < 0 {
+		return nil, fmt.Errorf("--index cannot be negative")
+	}
 	text, err := s.text(args)
 	if err != nil {
 		return nil, err
@@ -35,10 +56,11 @@ func (s linkSource) resolve(args []string) ([]string, error) {
 		return nil, fmt.Errorf("no links found (expected vless://, vmess://, trojan://, ss://, hysteria2:// lines or a base64 subscription)")
 	}
 	if s.index > 0 {
-		if s.index > len(links) {
+		if int(s.index) > len(links) {
 			return nil, fmt.Errorf("--index %d is out of range: the subscription has %d links", s.index, len(links))
 		}
-		return links[s.index-1 : s.index], nil
+		// Avoid retaining the whole subscription while importing one node.
+		return []string{strings.Clone(links[s.index-1])}, nil
 	}
 	return links, nil
 }
@@ -52,22 +74,35 @@ func (s linkSource) text(args []string) (string, error) {
 	case s.file == "":
 		return strings.TrimSpace(args[0]), nil
 	}
-	var data []byte
-	var err error
-	if s.file == "-" {
-		data, err = io.ReadAll(io.LimitReader(os.Stdin, subMaxBody))
-	} else {
-		data, err = os.ReadFile(s.file)
+	input := os.Stdin
+	if s.file != "-" {
+		file, err := os.Open(s.file)
+		if err != nil {
+			return "", err
+		}
+		defer file.Close()
+		input = file
 	}
-	if err != nil {
+	text, err := readSubscription(input)
+	return strings.TrimSpace(text), err
+}
+
+func readSubscription(input io.Reader) (string, error) {
+	// Read one extra byte so an oversized input cannot look like a valid
+	// subscription ending exactly at the limit.
+	var body strings.Builder
+	if _, err := io.Copy(&body, io.LimitReader(input, subMaxBody+1)); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(data)), nil
+	if body.Len() > subMaxBody {
+		return "", fmt.Errorf("subscription exceeds the %d MiB limit", subMaxBody>>20)
+	}
+	return body.String(), nil
 }
 
 func isHTTPURL(text string) bool {
-	lower := strings.ToLower(text)
-	return (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(text, "\n\r")
+	scheme, _, ok := strings.Cut(text, "://")
+	return ok && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")) && !strings.ContainsAny(text, "\n\r")
 }
 
 func fetchSubscription(rawURL string, insecure bool) (string, error) {
@@ -91,11 +126,11 @@ func fetchSubscription(rawURL string, insecure bool) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("fetch subscription: HTTP %s", resp.Status)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, subMaxBody))
+	body, err := readSubscription(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("fetch subscription: %w", err)
 	}
-	return string(body), nil
+	return body, nil
 }
 
 func splitLinks(text string) []string {
@@ -104,18 +139,27 @@ func splitLinks(text string) []string {
 		return nil
 	}
 	if !strings.Contains(text, "://") {
-		for _, enc := range []*base64.Encoding{
-			base64.StdEncoding, base64.RawStdEncoding,
-			base64.URLEncoding, base64.RawURLEncoding,
-		} {
-			if decoded, err := enc.DecodeString(strings.Join(strings.Fields(text), "")); err == nil && strings.Contains(string(decoded), "://") {
-				text = string(decoded)
-				break
+		text = strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return -1
 			}
+			return r
+		}, text)
+		enc := base64.StdEncoding
+		if strings.ContainsAny(text, "-_") {
+			enc = base64.URLEncoding
 		}
+		if !strings.HasSuffix(text, "=") {
+			enc = enc.WithPadding(base64.NoPadding)
+		}
+		decoded, err := enc.DecodeString(text)
+		if err != nil {
+			return nil
+		}
+		text = string(decoded)
 	}
 	var links []string
-	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", "\n"), "\n") {
+	for line := range strings.FieldsFuncSeq(text, func(r rune) bool { return r == '\r' || r == '\n' }) {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "://") {
 			continue

@@ -1,79 +1,75 @@
 package cli
 
 import (
+	"fmt"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/buildinfo"
 	"github.com/ApostolDmitry/vpner/internal/rpcclient"
 	"github.com/spf13/cobra"
 )
 
-var (
-	cfgPath      string
-	sshHost      string
-	addr         string
-	unixPath     string
-	password     string
-	timeout      string
+// Each invocation owns its flags and connection. Help, version and update
+// never need to open a connection to the daemon.
+type app struct {
+	rt           *rpcclient.Runtime
+	timeout      time.Duration
 	defaultChain string
-
-	rt                   *rpcclient.Runtime
-	resolvedDefaultChain string
-
-	rootCmd = &cobra.Command{
-		Use:          "vpnerctl",
-		Short:        "CLI for managing vpnerd",
-		Version:      buildinfo.String(),
-		SilenceUsage: true,
-		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if rt != nil {
-				return nil
-			}
-			opts, err := rpcclient.ResolveOptions(rpcclient.Options{
-				ConfigPath:   cfgPath,
-				SSH:          sshHost,
-				Addr:         addr,
-				Unix:         unixPath,
-				Password:     password,
-				Timeout:      timeout,
-				DefaultChain: defaultChain,
-			})
-			if err != nil {
-				return err
-			}
-			rpcTimeout = opts.Timeout
-			resolvedDefaultChain = opts.DefaultChain
-			rt, err = rpcclient.NewRuntime(opts)
-			return err
-		},
-	}
-)
+}
 
 func Execute() {
-	err := rootCmd.Execute()
-	if rt != nil {
-		rt.Close()
-	}
-	if err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		os.Exit(1)
 	}
 }
 
-func init() {
-	rootCmd.PersistentFlags().StringVar(&sshHost, "ssh", "", "SSH host for the router's local vpner socket")
-	rootCmd.PersistentFlags().StringVarP(&cfgPath, "config", "c", "", "path to CLI config (default ~/.vpner.cnf)")
-	rootCmd.PersistentFlags().StringVar(&addr, "addr", "", "vpnerd TCP address")
-	rootCmd.PersistentFlags().StringVar(&unixPath, "unix", "", "vpnerd unix socket")
-	rootCmd.PersistentFlags().StringVarP(&password, "password", "p", "", "password for vpnerd")
-	rootCmd.PersistentFlags().StringVar(&timeout, "timeout", "", "RPC timeout (e.g. 30s or 10 for seconds)")
-	rootCmd.PersistentFlags().StringVar(&defaultChain, "default-chain", "", "default chain for commands that require --chain")
+func run(args []string) error {
+	var a app
+	root := a.rootCmd()
+	root.SetArgs(args)
+	err := root.Execute()
+	if a.rt != nil {
+		a.rt.Close()
+	}
+	return err
+}
 
-	rootCmd.AddCommand(statusCmd())
-	rootCmd.AddCommand(updateCmd())
-	rootCmd.AddCommand(syncCmd())
-	rootCmd.AddCommand(routeCmd)
-	rootCmd.AddCommand(dnsCmd)
-	rootCmd.AddCommand(unblockCmd)
-	rootCmd.AddCommand(interfaceCmd)
-	rootCmd.AddCommand(xrayCmd)
+func (a *app) rootCmd() *cobra.Command {
+	var flags rpcclient.Options
+	root := &cobra.Command{
+		Use:          "vpnerctl",
+		Short:        "CLI for managing vpnerd",
+		Version:      buildinfo.String(),
+		SilenceUsage: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			// A missing shell variable must not redirect a mutation to the
+			// default router instead of the explicitly selected one.
+			for _, name := range []string{"addr", "unix", "ssh"} {
+				if f := cmd.Flags().Lookup(name); f != nil && f.Changed && strings.TrimSpace(f.Value.String()) == "" {
+					return fmt.Errorf("--%s cannot be empty", name)
+				}
+			}
+			opts, err := rpcclient.ResolveOptions(flags)
+			if err != nil {
+				return err
+			}
+			a.timeout, a.defaultChain = opts.Timeout, opts.DefaultChain
+			a.rt, err = rpcclient.NewRuntime(opts)
+			return err
+		},
+	}
+
+	f := root.PersistentFlags()
+	f.StringVar(&flags.SSH, "ssh", "", "SSH host for the router's local vpner socket")
+	f.StringVarP(&flags.ConfigPath, "config", "c", "", "path to CLI config (default ~/.vpner.cnf)")
+	f.StringVar(&flags.Addr, "addr", "", "vpnerd TCP address")
+	f.StringVar(&flags.Unix, "unix", "", "vpnerd unix socket")
+	f.StringVarP(&flags.Password, "password", "p", "", "password for vpnerd")
+	f.StringVar(&flags.Timeout, "timeout", "", "RPC timeout (e.g. 30s or 10 for seconds)")
+	f.StringVar(&flags.DefaultChain, "default-chain", "", "default chain for commands that require --chain")
+
+	root.AddCommand(a.statusCmd(), updateCmd(), a.syncCmd(), a.routeCmd(), a.dnsCmd(), a.unblockCmd(), a.interfaceCmd(), a.xrayCmd())
+	return root
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc/codes"
@@ -12,48 +13,54 @@ import (
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
 )
 
-var routeCmd = &cobra.Command{
-	Use:   "route",
-	Short: "Full tunnel: send all LAN internet traffic through one chain",
-	Long: "Per-rule routing (unblock rules) keeps working for other chains; everything else " +
-		"from the LAN that is not a local destination goes through the selected chain.",
+func (a *app) routeCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "route",
+		Short: "Full tunnel: send all LAN internet traffic through one chain",
+		Long: "Per-rule routing (unblock rules) keeps working for other chains; everything else " +
+			"from the LAN that is not a local destination goes through the selected chain.",
+	}
+	cmd.AddCommand(
+		a.routeAllCmd(),
+		a.routeSplitCmd(),
+		a.routeStatusCmd(),
+	)
+	return cmd
 }
 
-func init() {
-	routeCmd.AddCommand(routeAllCmd())
-	routeCmd.AddCommand(routeSplitCmd())
-	routeCmd.AddCommand(routeStatusCmd())
-}
-
-func routeAllCmd() *cobra.Command {
+func (a *app) routeAllCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "all <chain>",
 		Short: "Route all LAN internet traffic through <chain> (interface id or xray chain)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return setDefaultRoute(args[0])
+			// The protocol reserves an empty target for "route split".
+			if strings.TrimSpace(args[0]) == "" {
+				return errors.New("route all requires a non-empty chain name")
+			}
+			return a.setDefaultRoute(args[0])
 		},
 	}
 }
 
-func routeSplitCmd() *cobra.Command {
+func (a *app) routeSplitCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "split",
 		Short: "Back to per-rule routing (disable the full tunnel)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return setDefaultRoute("")
+			return a.setDefaultRoute("")
 		},
 	}
 }
 
-func routeStatusCmd() *cobra.Command {
+func (a *app) routeStatusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show the current routing mode (exit code 1 when the full tunnel is set but inactive)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
 				resp, err := c.Status(ctx, &grpcpb.Empty{})
 				if err != nil {
 					return routeError(err)
@@ -74,13 +81,13 @@ func routeStatusCmd() *cobra.Command {
 	}
 }
 
-func setDefaultRoute(chain string) error {
-	return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+func (a *app) setDefaultRoute(chain string) error {
+	return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
 		resp, err := c.SetDefaultRoute(ctx, &grpcpb.DefaultRouteRequest{ChainName: chain})
 		if err != nil {
 			return routeError(err)
 		}
-		return printGenericResponse(resp)
+		return printGenericResponse(resp, nil)
 	})
 }
 

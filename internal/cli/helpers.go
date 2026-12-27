@@ -7,33 +7,30 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/spf13/cobra"
 
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
 )
 
-var rpcTimeout = 120 * time.Second
-
 func noDial(*cobra.Command, []string) error { return nil }
 
-func withClient(fn func(ctx context.Context, c grpcpb.VpnerManagerClient) error) error {
-	if rt == nil {
+func (a *app) withClient(fn func(ctx context.Context, c grpcpb.VpnerManagerClient) error) error {
+	if a.rt == nil {
 		return fmt.Errorf("client is not initialized")
 	}
-	ctx, cancel := rt.Context(rpcTimeout)
+	ctx, cancel := a.rt.Context(a.timeout)
 	defer cancel()
-	return fn(ctx, rt.Client())
+	return fn(ctx, a.rt.Client())
 }
 
-func resolveChainOrPrompt(chain string) (string, error) {
+func (a *app) resolveChainOrPrompt(chain string) (string, error) {
 	chain = strings.TrimSpace(chain)
 	if chain != "" {
 		return chain, nil
 	}
-	if resolvedDefaultChain != "" {
-		return resolvedDefaultChain, nil
+	if a.defaultChain != "" {
+		return a.defaultChain, nil
 	}
 	if !isTerminal() {
 		return "", fmt.Errorf("--chain is required")
@@ -60,23 +57,22 @@ func isTerminal() bool {
 	return (info.Mode() & os.ModeCharDevice) != 0
 }
 
-func printGenericResponse(resp *grpcpb.GenericResponse) error {
-	return handleGenericResponse(resp, false)
+func printGenericResponse(resp *grpcpb.GenericResponse, err error) error {
+	if err := checkGenericResponse(resp, err); err != nil {
+		return err
+	}
+	fmt.Println(resp.GetSuccess().Message)
+	return nil
 }
 
-func checkGenericResponse(resp *grpcpb.GenericResponse) error {
-	return handleGenericResponse(resp, true)
-}
-
-func handleGenericResponse(resp *grpcpb.GenericResponse, quiet bool) error {
-	switch r := resp.Result.(type) {
-	case *grpcpb.GenericResponse_Success:
-		if !quiet {
-			fmt.Println(r.Success.Message)
-		}
-	case *grpcpb.GenericResponse_Error:
-		return fmt.Errorf("%s", r.Error.Message)
-	default:
+func checkGenericResponse(resp *grpcpb.GenericResponse, err error) error {
+	if err != nil {
+		return err
+	}
+	if failure := resp.GetError(); failure != nil {
+		return fmt.Errorf("%s", failure.Message)
+	}
+	if resp.GetSuccess() == nil {
 		return fmt.Errorf("unknown response type")
 	}
 	return nil
@@ -105,5 +101,5 @@ func humanBytes(n uint64) string {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGT"[exp])
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }

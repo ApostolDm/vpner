@@ -30,11 +30,19 @@ func TestResolveOptionsMergesConfigAndFlags(t *testing.T) {
 	if opts.Addr != "10.0.0.2:9000" {
 		t.Fatalf("unexpected addr: %s", opts.Addr)
 	}
-	if opts.Unix != "/tmp/from-config.sock" {
-		t.Fatalf("unexpected unix path: %s", opts.Unix)
+	if target := dialTarget(opts); target != "passthrough:///10.0.0.2:9000" {
+		t.Fatalf("explicit --addr ignored: %s", target)
 	}
-	if opts.Password != "secret" {
-		t.Fatalf("unexpected password: %s", opts.Password)
+	if opts.Password != "" {
+		t.Fatal("sent a stored password to a different address")
+	}
+	same, err := ResolveOptions(Options{ConfigPath: cfgPath, Addr: "router.local:50051"})
+	if err != nil || same.Password != "secret" {
+		t.Fatal("missing password for the configured address")
+	}
+	override, err := ResolveOptions(Options{ConfigPath: cfgPath, Addr: opts.Addr, Password: "explicit"})
+	if err != nil || override.Password != "explicit" {
+		t.Fatal("explicit password ignored")
 	}
 	if opts.Timeout != 45*time.Second {
 		t.Fatalf("unexpected timeout: %s", opts.Timeout)
@@ -77,6 +85,12 @@ func TestParseTimeout(t *testing.T) {
 		{name: "duration", value: "30s", want: 30 * time.Second},
 		{name: "seconds as number", value: "2.5", want: 2500 * time.Millisecond},
 		{name: "negative", value: "-1", wantErr: true},
+		{name: "zero", value: "0", want: 0},
+		{name: "small seconds", value: "0.0000000001", wantErr: true},
+		{name: "small duration", value: "0.1ns", wantErr: true},
+		{name: "overflow", value: "1e25", wantErr: true},
+		{name: "nan", value: "NaN", wantErr: true},
+		{name: "infinite", value: "+Inf", wantErr: true},
 		{name: "invalid", value: "abc", wantErr: true},
 	}
 
@@ -99,5 +113,29 @@ func TestParseTimeout(t *testing.T) {
 				t.Fatalf("unexpected timeout for %q: got %s want %s", tc.value, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestConfigRejectsAmbiguousTarget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte("addr: old:1234\n---\nssh: new\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveOptions(Options{ConfigPath: path}); err == nil {
+		t.Fatal("selected a router from a multi-document configuration")
+	}
+}
+
+func TestExplicitTransport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte("ssh: router\nunix: /old\naddr: old:1234\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, err := ResolveOptions(Options{ConfigPath: path, Unix: "/new"})
+	if err != nil || dialTarget(o) != "unix:///new" {
+		t.Fatalf("explicit unix = %+v, %v", o, err)
+	}
+	if _, err := ResolveOptions(Options{ConfigPath: path, Addr: "old:1234", Unix: "/tmp/sock"}); err == nil {
+		t.Fatal("conflicting transport flags accepted")
 	}
 }

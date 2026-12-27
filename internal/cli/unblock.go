@@ -12,27 +12,27 @@ import (
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
 )
 
-var (
-	unblockCmd = &cobra.Command{
+func (a *app) unblockCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "unblock",
 		Short: "Manage unblock rules",
 	}
-)
-
-func init() {
-	unblockCmd.AddCommand(unblockListCmd())
-	unblockCmd.AddCommand(unblockAddCmd())
-	unblockCmd.AddCommand(unblockDelCmd())
-	unblockCmd.AddCommand(unblockImportFileCmd())
-	unblockCmd.AddCommand(unblockDeleteFileCmd())
+	cmd.AddCommand(
+		a.unblockListCmd(),
+		a.unblockAddCmd(),
+		a.unblockDelCmd(),
+		a.unblockFileCmd(true),
+		a.unblockFileCmd(false),
+	)
+	return cmd
 }
 
-func unblockListCmd() *cobra.Command {
+func (a *app) unblockListCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "Show unblock rules",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
 				resp, err := c.UnblockList(ctx, &grpcpb.Empty{})
 				if err != nil {
 					return err
@@ -50,28 +50,23 @@ func unblockListCmd() *cobra.Command {
 	}
 }
 
-func unblockAddCmd() *cobra.Command {
+func (a *app) unblockAddCmd() *cobra.Command {
 	var chain string
 	cmd := &cobra.Command{
 		Use:   "add <pattern>",
 		Short: "Add unblock pattern (domain, IP or subnet)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var err error
-			chain, err = resolveChainOrPrompt(chain)
+			target, err := a.resolveChainOrPrompt(chain)
 			if err != nil {
 				return err
 			}
 			pattern := args[0]
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				resp, err := c.UnblockAdd(ctx, &grpcpb.UnblockAddRequest{
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+				return printGenericResponse(c.UnblockAdd(ctx, &grpcpb.UnblockAddRequest{
 					Domain:    pattern,
-					ChainName: chain,
-				})
-				if err != nil {
-					return err
-				}
-				return printGenericResponse(resp)
+					ChainName: target,
+				}))
 			})
 		},
 	}
@@ -79,72 +74,62 @@ func unblockAddCmd() *cobra.Command {
 	return cmd
 }
 
-func unblockDelCmd() *cobra.Command {
+func (a *app) unblockDelCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "del <pattern>",
 		Short: "Delete unblock pattern (domain, IP or subnet)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pattern := args[0]
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				resp, err := c.UnblockDel(ctx, &grpcpb.UnblockDelRequest{Domain: pattern})
-				if err != nil {
-					return err
-				}
-				return printGenericResponse(resp)
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+				return printGenericResponse(c.UnblockDel(ctx, &grpcpb.UnblockDelRequest{Domain: pattern}))
 			})
 		},
 	}
 }
 
-func unblockImportFileCmd() *cobra.Command {
-	var (
-		chain string
-		file  string
-		force bool
-	)
-
+func (a *app) unblockFileCmd(add bool) *cobra.Command {
+	var chain, file string
+	var force bool
+	use, short, verb := "delete-file", "Delete unblock patterns listed in a file", "Deleted"
+	if add {
+		use, short, verb = "import-file", "Import unblock patterns from a file", "Imported"
+	}
 	cmd := &cobra.Command{
-		Use:   "import-file",
-		Short: "Import unblock patterns from a file",
+		Use:   use,
+		Short: short,
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var err error
-
-			chain, err = resolveChainOrPrompt(chain)
-			if err != nil {
-				return err
+			target := ""
+			if add {
+				var err error
+				target, err = a.resolveChainOrPrompt(chain)
+				if err != nil {
+					return err
+				}
 			}
-
 			patterns, err := readPatternsFromFile(file)
 			if err != nil {
 				return err
 			}
-
-			var imported, failed int
+			failed := 0
 			for _, pattern := range patterns {
-
-				err := withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-					resp, err := c.UnblockAdd(ctx, &grpcpb.UnblockAddRequest{
-						Domain:    pattern,
-						ChainName: chain,
-					})
-					if err != nil {
-						return err
+				err := a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+					if add {
+						return checkGenericResponse(c.UnblockAdd(ctx, &grpcpb.UnblockAddRequest{Domain: pattern, ChainName: target}))
 					}
-					return checkGenericResponse(resp)
+					return checkGenericResponse(c.UnblockDel(ctx, &grpcpb.UnblockDelRequest{Domain: pattern}))
 				})
-				if err != nil {
-					if force {
-						fmt.Printf("ERROR %s: %v\n", pattern, err)
-						failed++
-						continue
-					}
+				if err == nil {
+					continue
+				}
+				if !force {
 					return fmt.Errorf("%s: %w", pattern, err)
 				}
-				imported++
+				fmt.Printf("ERROR %s: %v\n", pattern, err)
+				failed++
 			}
-
-			fmt.Printf("Imported %d patterns from %s", imported, file)
+			fmt.Printf("%s %d patterns from %s", verb, len(patterns)-failed, file)
 			if failed > 0 {
 				fmt.Printf(" (%d errors ignored)", failed)
 			}
@@ -152,69 +137,12 @@ func unblockImportFileCmd() *cobra.Command {
 			return nil
 		},
 	}
-
-	cmd.Flags().StringVar(&chain, "chain", "", "chain name (VPN interface)")
-	cmd.Flags().StringVar(&file, "file", "", "path to file with patterns")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "ignore errors and continue")
-
-	_ = cmd.MarkFlagRequired("file")
-
-	return cmd
-}
-
-func unblockDeleteFileCmd() *cobra.Command {
-	var (
-		file  string
-		force bool
-	)
-
-	cmd := &cobra.Command{
-		Use:   "delete-file",
-		Short: "Delete unblock patterns listed in a file",
-		RunE: func(cmd *cobra.Command, args []string) error {
-
-			patterns, err := readPatternsFromFile(file)
-			if err != nil {
-				return err
-			}
-
-			var removed, failed int
-			for _, pattern := range patterns {
-
-				err := withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-					resp, err := c.UnblockDel(ctx, &grpcpb.UnblockDelRequest{
-						Domain: pattern,
-					})
-					if err != nil {
-						return err
-					}
-					return checkGenericResponse(resp)
-				})
-				if err != nil {
-					if force {
-						fmt.Printf("ERROR %s: %v\n", pattern, err)
-						failed++
-						continue
-					}
-					return fmt.Errorf("%s: %w", pattern, err)
-				}
-				removed++
-			}
-
-			fmt.Printf("Deleted %d patterns from %s", removed, file)
-			if failed > 0 {
-				fmt.Printf(" (%d errors ignored)", failed)
-			}
-			fmt.Println()
-			return nil
-		},
+	if add {
+		cmd.Flags().StringVar(&chain, "chain", "", "chain name (VPN interface)")
 	}
-
 	cmd.Flags().StringVar(&file, "file", "", "path to file with patterns")
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "ignore errors and continue")
-
 	_ = cmd.MarkFlagRequired("file")
-
 	return cmd
 }
 

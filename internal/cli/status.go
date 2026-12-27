@@ -10,12 +10,12 @@ import (
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
 )
 
-func statusCmd() *cobra.Command {
+func (a *app) statusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show a daemon-wide status overview",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
 				resp, err := c.Status(ctx, &grpcpb.Empty{})
 				if err != nil {
 					return err

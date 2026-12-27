@@ -1,7 +1,10 @@
 package rpcclient
 
 import (
+	"cmp"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -51,87 +54,76 @@ func ResolveOptions(opts Options) (ResolvedOptions, error) {
 		}
 	}
 
-	var fileCfg *fileConfig
-	if cfgPath != "" {
-		if cfg, err := readConfig(cfgPath); err != nil {
-			return ResolvedOptions{}, err
-		} else {
-			fileCfg = cfg
-		}
-	}
-
-	resolved := ResolvedOptions{
-		SSH:      opts.SSH,
-		Addr:     opts.Addr,
-		Unix:     opts.Unix,
-		Password: opts.Password,
-	}
-	timeoutValue := strings.TrimSpace(opts.Timeout)
-	defaultChain := strings.TrimSpace(opts.DefaultChain)
-
 	if opts.SSH != "" && (opts.Unix != "" || opts.Addr != "" || opts.Password != "") {
 		return ResolvedOptions{}, fmt.Errorf("--ssh cannot be combined with --addr, --unix or --password")
 	}
-	if fileCfg != nil {
-		if opts.SSH == "" && opts.Addr == "" && opts.Unix == "" {
-			resolved.SSH = fileCfg.SSH
-		}
-		if resolved.SSH != "" {
-			resolved.SSHKnownHosts = fileCfg.SSHKnownHosts
-		}
+	if opts.Unix != "" && opts.Addr != "" {
+		return ResolvedOptions{}, fmt.Errorf("--unix cannot be combined with --addr")
 	}
-	if resolved.Addr == "" && fileCfg != nil && fileCfg.Addr != "" {
-		resolved.Addr = fileCfg.Addr
+	cfg, err := readConfig(cfgPath)
+	if err != nil {
+		return ResolvedOptions{}, err
 	}
-	if resolved.Unix == "" && fileCfg != nil && fileCfg.Unix != "" {
-		resolved.Unix = fileCfg.Unix
+	resolved := ResolvedOptions{
+		SSH:          opts.SSH,
+		Unix:         opts.Unix,
+		Addr:         opts.Addr,
+		Timeout:      defaultTimeout,
+		DefaultChain: cmp.Or(strings.TrimSpace(opts.DefaultChain), strings.TrimSpace(cfg.DefaultChain)),
 	}
-	if resolved.Password == "" && fileCfg != nil && fileCfg.Password != "" {
-		resolved.Password = fileCfg.Password
-	}
-	if timeoutValue == "" && fileCfg != nil && strings.TrimSpace(fileCfg.Timeout) != "" {
-		timeoutValue = fileCfg.Timeout
-	}
-	if defaultChain == "" && fileCfg != nil && strings.TrimSpace(fileCfg.DefaultChain) != "" {
-		defaultChain = fileCfg.DefaultChain
-	}
-
-	if resolved.SSH != "" {
-		resolved.Addr, resolved.Unix, resolved.Password = "", "", ""
-	} else if resolved.Addr == "" && resolved.Unix == "" {
-		resolved.Unix = "/tmp/vpner.sock"
-	}
-	if resolved.SSH == "" && resolved.Addr == "" {
-		resolved.Addr = ":50051"
-	}
-
-	if timeoutValue != "" {
-		timeout, err := parseTimeout(timeoutValue)
+	if timeout := cmp.Or(strings.TrimSpace(opts.Timeout), strings.TrimSpace(cfg.Timeout)); timeout != "" {
+		resolved.Timeout, err = parseTimeout(timeout)
 		if err != nil {
 			return ResolvedOptions{}, err
 		}
-		resolved.Timeout = timeout
-	} else {
-		resolved.Timeout = defaultTimeout
 	}
-	resolved.DefaultChain = strings.TrimSpace(defaultChain)
 
+	// Select the transport as a unit. A stored Unix socket must not
+	// silently override an explicit --addr, or vice versa.
+	if opts.SSH == "" && opts.Unix == "" && opts.Addr == "" {
+		resolved.SSH, resolved.Unix, resolved.Addr = cfg.SSH, cfg.Unix, cfg.Addr
+	}
+	if resolved.SSH != "" {
+		resolved.SSHKnownHosts = cfg.SSHKnownHosts
+		resolved.Addr, resolved.Unix = "", ""
+		return resolved, nil
+	}
+	if resolved.Addr == "" {
+		resolved.Unix = cmp.Or(resolved.Unix, "/tmp/vpner.sock")
+		resolved.Addr = ":50051"
+	}
+	// A stored password belongs to its configured endpoint. Do not send
+	// it to an unrelated server selected with --addr.
+	if resolved.Unix == "" {
+		resolved.Password = opts.Password
+		if resolved.Addr == cfg.Addr && opts.Password == "" {
+			resolved.Password = cfg.Password
+		}
+	}
 	return resolved, nil
 }
 
-func readConfig(path string) (*fileConfig, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
+func readConfig(path string) (fileConfig, error) {
 	var cfg fileConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, err
+	if path == "" {
+		return cfg, nil
 	}
-	return &cfg, nil
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	defer file.Close()
+	dec := yaml.NewDecoder(file)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
+		return cfg, err
+	}
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		return cfg, fmt.Errorf("expected a single YAML document in %s", path)
+	}
+	return cfg, nil
 }
 
 func parseTimeout(value string) (time.Duration, error) {
@@ -139,18 +131,24 @@ func parseTimeout(value string) (time.Duration, error) {
 	if trimmed == "" {
 		return 0, nil
 	}
-	if dur, err := time.ParseDuration(trimmed); err == nil {
-		if dur < 0 {
+	dur, err := time.ParseDuration(trimmed)
+	if err != nil {
+		seconds, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil || math.IsNaN(seconds) || seconds >= float64(math.MaxInt64)/float64(time.Second) {
+			return 0, fmt.Errorf("invalid timeout %q (use 30s or number of seconds)", trimmed)
+		}
+		if seconds < 0 {
 			return 0, fmt.Errorf("timeout must be >= 0")
 		}
-		return dur, nil
+		dur = time.Duration(seconds * float64(time.Second))
+		trimmed, _, _ = strings.Cut(strings.ToLower(trimmed), "e")
 	}
-	seconds, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid timeout %q (use 30s or number of seconds)", trimmed)
-	}
-	if seconds < 0 {
+	if dur < 0 {
 		return 0, fmt.Errorf("timeout must be >= 0")
 	}
-	return time.Duration(seconds * float64(time.Second)), nil
+	// Zero disables the deadline. Reject precision loss for nonzero input.
+	if dur == 0 && strings.ContainsAny(trimmed, "123456789") {
+		return 0, fmt.Errorf("nonzero timeout must be at least 1ns")
+	}
+	return dur, nil
 }

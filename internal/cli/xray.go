@@ -10,46 +10,44 @@ import (
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
 )
 
-var xrayCmd = &cobra.Command{
-	Use:   "xray",
-	Short: "Manage Xray chains",
+func (a *app) xrayCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "xray",
+		Short: "Manage Xray chains",
+	}
+	cmd.AddCommand(
+		a.xrayListCmd(),
+		a.xrayCreateCmd(),
+		a.xrayUpdateCmd(),
+		a.xrayDeleteCmd(),
+		a.xrayStartStopCmd("start", grpcpb.ManageAction_START),
+		a.xrayStartStopCmd("stop", grpcpb.ManageAction_STOP),
+		a.xrayStartStopCmd("status", grpcpb.ManageAction_STATUS),
+		a.xrayTestCmd(),
+		a.xrayAutorunCmd(),
+	)
+	return cmd
 }
 
-func init() {
-	xrayCmd.AddCommand(xrayListCmd())
-	xrayCmd.AddCommand(xrayCreateCmd())
-	xrayCmd.AddCommand(xrayUpdateCmd())
-	xrayCmd.AddCommand(xrayDeleteCmd())
-	xrayCmd.AddCommand(xrayStartStopCmd("start", grpcpb.ManageAction_START))
-	xrayCmd.AddCommand(xrayStartStopCmd("stop", grpcpb.ManageAction_STOP))
-	xrayCmd.AddCommand(xrayStartStopCmd("status", grpcpb.ManageAction_STATUS))
-	xrayCmd.AddCommand(xrayTestCmd())
-	xrayCmd.AddCommand(xrayAutorunCmd())
-}
-
-func xrayTestCmd() *cobra.Command {
+func (a *app) xrayTestCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "test <chain>",
 		Short: "Probe a chain (config validity, server reachability, inbound port)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				resp, err := c.XrayTest(ctx, &grpcpb.XrayRequest{ChainName: args[0]})
-				if err != nil {
-					return err
-				}
-				return printGenericResponse(resp)
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+				return printGenericResponse(c.XrayTest(ctx, &grpcpb.XrayRequest{ChainName: args[0]}))
 			})
 		},
 	}
 }
 
-func xrayListCmd() *cobra.Command {
+func (a *app) xrayListCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List Xray chains",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
 				resp, err := c.XrayList(ctx, &grpcpb.Empty{})
 				if err != nil {
 					return err
@@ -72,7 +70,7 @@ func xrayListCmd() *cobra.Command {
 	}
 }
 
-func xrayCreateCmd() *cobra.Command {
+func (a *app) xrayCreateCmd() *cobra.Command {
 	var autorun bool
 	src := linkSource{}
 	cmd := &cobra.Command{
@@ -84,32 +82,34 @@ func xrayCreateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				if len(links) == 1 {
-					resp, err := c.XrayCreate(ctx, &grpcpb.XrayCreateRequest{Link: links[0], AutoRun: autorun})
-					if err != nil {
-						return err
-					}
-					return printGenericResponse(resp)
-				}
-				failed := 0
-				for i, link := range links {
+			failed := 0
+			for i, link := range links {
+				// Start a separate deadline per node, especially when each
+				// autorun waits for Xray's startup grace period.
+				err := a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
 					resp, err := c.XrayCreate(ctx, &grpcpb.XrayCreateRequest{Link: link, AutoRun: autorun})
 					if err != nil {
 						return err
 					}
-					if err := checkGenericResponse(resp); err != nil {
+					if len(links) == 1 {
+						return printGenericResponse(resp, nil)
+					}
+					if err := checkGenericResponse(resp, nil); err != nil {
 						failed++
 						fmt.Printf("%d/%d %s: SKIPPED: %v\n", i+1, len(links), describeLink(link), err)
-						continue
+					} else {
+						fmt.Printf("%d/%d %s: %s\n", i+1, len(links), describeLink(link), resp.GetSuccess().Message)
 					}
-					fmt.Printf("%d/%d %s: %s\n", i+1, len(links), describeLink(link), resp.GetSuccess().Message)
+					return nil
+				})
+				if err != nil {
+					return err
 				}
-				if failed == len(links) {
-					return fmt.Errorf("no chain was created")
-				}
-				return nil
-			})
+			}
+			if failed == len(links) {
+				return fmt.Errorf("no chain was created")
+			}
+			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&autorun, "autorun", false, "start chain after creation")
@@ -117,7 +117,7 @@ func xrayCreateCmd() *cobra.Command {
 	return cmd
 }
 
-func xrayUpdateCmd() *cobra.Command {
+func (a *app) xrayUpdateCmd() *cobra.Command {
 	src := linkSource{}
 	cmd := &cobra.Command{
 		Use:   "update <chain> [link | subscription-url]",
@@ -137,12 +137,8 @@ func xrayUpdateCmd() *cobra.Command {
 				}
 				return fmt.Errorf("%s", strings.TrimRight(b.String(), "\n"))
 			}
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				resp, err := c.XrayUpdate(ctx, &grpcpb.XrayUpdateRequest{ChainName: chain, Link: links[0]})
-				if err != nil {
-					return err
-				}
-				return printGenericResponse(resp)
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+				return printGenericResponse(c.XrayUpdate(ctx, &grpcpb.XrayUpdateRequest{ChainName: chain, Link: links[0]}))
 			})
 		},
 	}
@@ -152,50 +148,42 @@ func xrayUpdateCmd() *cobra.Command {
 
 func addLinkSourceFlags(cmd *cobra.Command, src *linkSource) {
 	cmd.Flags().StringVar(&src.file, "file", "", "read the link(s) or subscription body from a file ('-' = stdin)")
-	cmd.Flags().IntVar(&src.index, "index", 0, "pick the N-th node of a subscription (1-based)")
+	cmd.Flags().Var(&src.index, "index", "pick the N-th node of a subscription (1-based)")
 	cmd.Flags().BoolVar(&src.insecure, "insecure", false, "skip TLS certificate verification when fetching a subscription URL")
 }
 
-func xrayDeleteCmd() *cobra.Command {
+func (a *app) xrayDeleteCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "delete <chain>",
 		Short: "Delete Xray chain",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			chain := args[0]
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				resp, err := c.XrayDelete(ctx, &grpcpb.XrayRequest{ChainName: chain})
-				if err != nil {
-					return err
-				}
-				return printGenericResponse(resp)
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+				return printGenericResponse(c.XrayDelete(ctx, &grpcpb.XrayRequest{ChainName: chain}))
 			})
 		},
 	}
 }
 
-func xrayStartStopCmd(name string, action grpcpb.ManageAction) *cobra.Command {
+func (a *app) xrayStartStopCmd(name string, action grpcpb.ManageAction) *cobra.Command {
 	return &cobra.Command{
 		Use:   name + " <chain>",
 		Short: fmt.Sprintf("%s Xray chain", name),
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			chain := args[0]
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				resp, err := c.XrayManage(ctx, &grpcpb.XrayManageRequest{
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+				return printGenericResponse(c.XrayManage(ctx, &grpcpb.XrayManageRequest{
 					ChainName: chain,
 					Act:       action,
-				})
-				if err != nil {
-					return err
-				}
-				return printGenericResponse(resp)
+				}))
 			})
 		},
 	}
 }
 
-func xrayAutorunCmd() *cobra.Command {
+func (a *app) xrayAutorunCmd() *cobra.Command {
 	var enable, disable bool
 	cmd := &cobra.Command{
 		Use:   "autorun <chain>",
@@ -210,15 +198,11 @@ func xrayAutorunCmd() *cobra.Command {
 				return fmt.Errorf("specify either --enable or --disable")
 			}
 			auto := enable
-			return withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
-				resp, err := c.XraySetAutorun(ctx, &grpcpb.XrayAutoRunRequest{
+			return a.withClient(func(ctx context.Context, c grpcpb.VpnerManagerClient) error {
+				return printGenericResponse(c.XraySetAutorun(ctx, &grpcpb.XrayAutoRunRequest{
 					ChainName: chain,
 					AutoRun:   auto,
-				})
-				if err != nil {
-					return err
-				}
-				return printGenericResponse(resp)
+				}))
 			})
 		},
 	}
