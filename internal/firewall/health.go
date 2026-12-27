@@ -3,99 +3,177 @@ package firewall
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 )
 
 func (i *IptablesManager) RoutingIntact() bool {
-	type probe struct {
-		iptablesCmd, table, chain, ipsetName string
-		markIfaces                           []string
+	// Take immutable routing snapshots. Evaluating a fresh default spec here
+	// used to repeat the watchdog's interface discovery and kernel probes.
+	type familyProbe struct {
+		f            ipFamily
+		routing      map[string]vpnRoutingInfo
+		defaultTable string
+		target       routeProbe
 	}
-
-	var probes []probe
-	type defaultProbe struct {
-		f     ipFamily
-		table string
-	}
-	var defaults []defaultProbe
-	var tproxyFamilies []ipFamily
+	var probes []familyProbe
 	i.mu.Lock()
 	names := i.guard.sets
 	for _, fam := range i.defaultFamilies() {
-		if spec, ok, _ := i.defaultSpecLocked(fam.f, fam.routing); ok {
-			defaults = append(defaults, defaultProbe{fam.f, spec.table})
-		}
-	}
-	for _, fam := range []struct {
-		f       ipFamily
-		routing map[string]vpnRoutingInfo
-	}{
-		{familyV4, i.routingV4},
-		{familyV6, i.routingV6},
-	} {
-		for ipsetName, info := range fam.routing {
-			p := probe{iptablesCmd: fam.f.iptablesCmd, table: info.Table, chain: info.ChainName, ipsetName: ipsetName}
-			if info.VPNType != vpnkind.Xray {
-				p.markIfaces = info.Ifaces
-			}
-			probes = append(probes, p)
-		}
-		if i.tproxyEnabled {
-			for _, info := range fam.routing {
-				if info.VPNType == vpnkind.Xray {
-					tproxyFamilies = append(tproxyFamilies, fam.f)
-					break
-				}
+		p := familyProbe{f: fam.f, routing: maps.Clone(fam.routing)}
+		if fam.applied.key != "" {
+			p.defaultTable = fam.applied.table
+			p.target = markProbe
+			if i.defaultTarget != nil && i.defaultTarget.kind == vpnkind.Xray {
+				name := familySet(i.defaultTarget.ipsetName, fam.f.iptablesCmd == familyV6.iptablesCmd)
+				p.target = xrayProbe(p.defaultTable, fam.routing[name].Port)
 			}
 		}
+		probes = append(probes, p)
 	}
 	i.mu.Unlock()
 
 	if len(names) != 0 && !i.domainListsIntact(names) {
 		return false
 	}
-	snapshots := make(map[string]string)
+	var sets map[string]bool
 	for _, p := range probes {
-		if !IPSetExists(p.ipsetName) {
-			return false
-		}
-		if p.markIfaces == nil {
-			if !chainExists(p.iptablesCmd, p.table, p.chain) {
-				return false
-			}
-			continue
-		}
-		snapshot, ok := snapshots[p.iptablesCmd]
-		if !ok {
-			var err error
-			snapshot, err = markSnapshot(p.iptablesCmd)
+		if len(p.routing) > 0 && sets == nil {
+			all, err := listIPSetNames()
 			if err != nil {
 				return false
 			}
-			snapshots[p.iptablesCmd] = snapshot
+			sets = make(map[string]bool, len(all))
+			for _, name := range all {
+				sets[name] = true
+			}
 		}
-		if !markChainIntact(snapshot, p.chain, p.ipsetName, p.markIfaces, p.iptablesCmd == familyV6.iptablesCmd) {
+		// Share a single iptables-save result across chains in one table.
+		snapshots := make(map[string]string)
+		snapshot := func(table string) string {
+			if data, ok := snapshots[table]; ok {
+				return data
+			}
+			data, err := tableSnapshot(p.f, table)
+			if err != nil {
+				return ""
+			}
+			snapshots[table] = data
+			return data
+		}
+		tproxy := false
+		for name, info := range p.routing {
+			if !sets[name] || !sets[staticSet(name)] {
+				return false
+			}
+			v6 := p.f.iptablesCmd == familyV6.iptablesCmd
+			data := snapshot(info.Table)
+			if info.VPNType == vpnkind.Xray {
+				if !xrayChainIntact(data, info, name, v6) {
+					return false
+				}
+				tproxy = tproxy || info.Table == tableMangle
+			} else if !markChainIntact(data, info.ChainName, name, info.Ifaces, v6) {
+				return false
+			}
+		}
+		if p.defaultTable != "" && !defaultIntact(snapshot(p.defaultTable), i.lanIfaces, p.target) {
 			return false
 		}
-	}
-	for _, d := range defaults {
-		if !i.defaultIntact(d.f, d.table) {
-			return false
-		}
-	}
-	for _, f := range tproxyFamilies {
-		if !tproxyLocalRoutingIntact(f) {
+		if tproxy && !tproxyLocalRoutingIntact(p.f) {
 			return false
 		}
 	}
 	return true
 }
 
-func chainExists(iptablesCmd, table, chain string) bool {
-	return exec.Command(iptablesCmd, "-t", table, "-n", "-L", chain).Run() == nil
+type routeProbe struct {
+	action     string
+	portOption string
+	port       string
+	protocols  []string
+}
+
+var markProbe = routeProbe{action: "MARK", protocols: []string{""}}
+
+func xrayProbe(table string, port int) routeProbe {
+	if table == tableMangle {
+		return routeProbe{"TPROXY", "--on-port ", strconv.Itoa(port), []string{" -p tcp", " -p udp"}}
+	}
+	return routeProbe{"REDIRECT", "--to-ports ", strconv.Itoa(port), []string{" -p tcp"}}
+}
+
+// iptables-save may include other options around --on-port. Compare a
+// complete value so port 123 does not also match a stale listener on 1234.
+func (p routeProbe) matchesPort(options string) bool {
+	if p.portOption == "" {
+		return true
+	}
+	_, tail, ok := strings.Cut(options, p.portOption)
+	port, _, _ := strings.Cut(strings.TrimSpace(tail), " ")
+	return ok && port == p.port
+}
+
+func defaultIntact(snapshot string, ifaces []string, target routeProbe) bool {
+	for _, iface := range ifaces {
+		if strings.Count(snapshot, preroutingJumpSpec(chainDefault, iface)+"\n") != 1 {
+			return false
+		}
+		// A firmware flush can leave both the declaration and LAN jumps.
+		for _, proto := range target.protocols {
+			prefix := "-A " + chainDefault + " -i " + iface + proto + " "
+			found := false
+			for line := range strings.Lines(snapshot) {
+				if !strings.HasPrefix(line, prefix) {
+					continue
+				}
+				if _, options, ok := strings.Cut(line, " -j "+target.action+" "); ok {
+					if found || !target.matchesPort(options) {
+						return false
+					}
+					found = true
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	return len(ifaces) > 0
+}
+
+func xrayChainIntact(snapshot string, info vpnRoutingInfo, set string, v6 bool) bool {
+	return routeChainIntact(snapshot, info.ChainName, set, info.Ifaces, v6, xrayProbe(info.Table, info.Port))
+}
+
+func markChainIntact(snapshot, chain, set string, ifaces []string, v6 bool) bool {
+	return routeChainIntact(snapshot, chain, set, ifaces, v6, markProbe)
+}
+
+// An existing chain can still have lost a LAN jump or one of its two
+// destination rules. iptables-save normalizes mark values.
+func routeChainIntact(snapshot, chain, set string, ifaces []string, v6 bool, target routeProbe) bool {
+	matches := destinationMatches(set, v6)
+	for _, iface := range ifaces {
+		if strings.Count(snapshot, preroutingJumpSpec(chain, iface)+"\n") != 1 {
+			return false
+		}
+		for _, proto := range target.protocols {
+			for _, match := range matches {
+				rule := "-A " + chain + " -i " + iface + proto + " " + match + " -j " + target.action + " "
+				_, rest, found := strings.Cut(snapshot, rule)
+				options, _, _ := strings.Cut(rest, "\n")
+				if !found || !target.matchesPort(options) || strings.Contains(rest, rule) {
+					return false
+				}
+			}
+		}
+	}
+	return len(ifaces) > 0
 }
 
 func routeTablePopulated(f ipFamily, tableID int) bool {
@@ -107,25 +185,7 @@ func routeTablePopulated(f ipFamily, tableID int) bool {
 	return len(bytes.TrimSpace(out)) > 0
 }
 
-func markSnapshot(cmd string) (string, error) {
-	data, err := exec.Command(iptablesSaveCmd(cmd), "-t", tableMangle).Output()
+func tableSnapshot(f ipFamily, table string) (string, error) {
+	data, err := exec.Command(f.iptablesSaveCmd, "-t", table).Output()
 	return string(data), err
-}
-
-// A chain can still exist after the firmware has flushed its contents or
-// removed a single LAN jump. Both cases require a fresh ruleset.
-func markChainIntact(snapshot, chain, set string, ifaces []string, v6 bool) bool {
-	for _, iface := range ifaces {
-		jump := preroutingJumpSpec(chain, iface) + "\n"
-		if strings.Count(snapshot, jump) != 1 {
-			return false
-		}
-		for _, match := range destinationMatches(set, v6) {
-			rule := "-A " + chain + " -i " + iface + " " + match + " -j MARK "
-			if strings.Count(snapshot, rule) != 1 {
-				return false
-			}
-		}
-	}
-	return len(ifaces) > 0
 }

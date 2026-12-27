@@ -2,7 +2,7 @@ package firewall
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
@@ -25,10 +25,6 @@ func (i *IptablesManager) XrayTable() string {
 	return tableNat
 }
 
-func routeApplied(info vpnRoutingInfo) bool {
-	return len(info.JumpRules) > 0
-}
-
 func (i *IptablesManager) XrayState(ipsetName string) XrayRouteState {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -40,7 +36,7 @@ func (i *IptablesManager) xrayStateLocked(ipsetName string) XrayRouteState {
 
 	if info, ok := i.routingV4[ipsetName]; ok && info.VPNType == vpnkind.Xray {
 		state.Known = true
-		state.V4Applied = routeApplied(info)
+		state.V4Applied = info.XrayApplied
 	}
 	if !i.ipv6Enabled {
 		return state
@@ -52,7 +48,7 @@ func (i *IptablesManager) xrayStateLocked(ipsetName string) XrayRouteState {
 	}
 	if info, ok := i.routingV6[ipsetName6]; ok && info.VPNType == vpnkind.Xray {
 		state.Known = true
-		state.V6Applied = routeApplied(info)
+		state.V6Applied = info.XrayApplied
 	}
 
 	return state
@@ -68,7 +64,15 @@ func (i *IptablesManager) ListXrayIPSets() []string {
 			list = append(list, ipsetName)
 		}
 	}
-	sort.Strings(list)
+	// A family-specific hook can remove IPv4 before IPv6. Shutdown and
+	// subsequent resets still have to visit the surviving routes.
+	for name, info := range i.routingV6 {
+		base, ok := strings.CutSuffix(name, ipv6Suffix)
+		if ok && info.VPNType == vpnkind.Xray && i.routingV4[base].VPNType != vpnkind.Xray {
+			list = append(list, base)
+		}
+	}
+	slices.Sort(list)
 	return list
 }
 
@@ -125,9 +129,7 @@ func (i *IptablesManager) PrepareXrayChain(chain string, port int, ifaces []stri
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	state := i.xrayStateLocked(ipsetName)
-	i.registerXrayEntryLocked(ipsetName, port, spec.Ifaces)
-	return spec, state, nil
+	return spec, i.registerXrayEntryLocked(ipsetName, port, spec.Ifaces), nil
 }
 
 func ensureManagedIPSet(ipsetName string, ipv6 bool, entryTimeout int) error {
@@ -144,17 +146,18 @@ func ensureManagedIPSet(ipsetName string, ipv6 bool, entryTimeout int) error {
 	return nil
 }
 
-func (i *IptablesManager) registerXrayEntryLocked(ipsetName string, port int, ifaces []string) {
+func (i *IptablesManager) registerXrayEntryLocked(ipsetName string, port int, ifaces []string) XrayRouteState {
+	known := i.xrayStateLocked(ipsetName).Known
 	i.registerXrayFamilyLocked(i.routingV4, ipsetName, port, ifaces)
-	if !i.ipv6Enabled {
-		return
+	if i.ipv6Enabled {
+		if name6, err := IpsetName6FromBase(ipsetName); err == nil {
+			i.registerXrayFamilyLocked(i.routingV6, name6, port, ifaces)
+		}
 	}
-
-	ipsetName6, err := IpsetName6FromBase(ipsetName)
-	if err != nil {
-		return
-	}
-	i.registerXrayFamilyLocked(i.routingV6, ipsetName6, port, ifaces)
+	// The old jumps only count as applied if they serve this port and LAN.
+	state := i.xrayStateLocked(ipsetName)
+	state.Known = known
+	return state
 }
 
 func (i *IptablesManager) registerXrayFamilyLocked(routing map[string]vpnRoutingInfo, ipsetName string, port int, ifaces []string) {
@@ -165,8 +168,8 @@ func (i *IptablesManager) registerXrayFamilyLocked(routing map[string]vpnRouting
 		Port:      port,
 		Ifaces:    append([]string(nil), ifaces...),
 	}
-	if prev, ok := routing[ipsetName]; ok && prev.VPNType == vpnkind.Xray && prev.Table == info.Table && prev.Port == port && strings.Join(prev.Ifaces, ",") == strings.Join(ifaces, ",") {
-		info.JumpRules = prev.JumpRules
+	if prev, ok := routing[ipsetName]; ok && prev.VPNType == vpnkind.Xray && prev.Table == info.Table && prev.Port == port && slices.Equal(prev.Ifaces, ifaces) {
+		info.XrayApplied = prev.XrayApplied
 	}
 	routing[ipsetName] = info
 }
@@ -175,25 +178,25 @@ func (i *IptablesManager) ResetAfterFlush(table string, resetV4, resetV6 bool) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	i.resetJumpState(table, resetV4, resetV6)
+	i.resetXrayState(table, resetV4, resetV6)
 	i.resetDefaultLocked(table, resetV4, resetV6)
 }
 
-func (i *IptablesManager) resetJumpState(table string, resetV4, resetV6 bool) {
-	clearJumps := func(routing map[string]vpnRoutingInfo) {
+func (i *IptablesManager) resetXrayState(table string, resetV4, resetV6 bool) {
+	invalidate := func(routing map[string]vpnRoutingInfo) {
 		for key, info := range routing {
-			if table != "" && info.Table != table {
+			if !info.XrayApplied || (table != "" && info.Table != table) {
 				continue
 			}
-			info.JumpRules = nil
+			info.XrayApplied = false
 			routing[key] = info
 		}
 	}
 
 	if resetV4 {
-		clearJumps(i.routingV4)
+		invalidate(i.routingV4)
 	}
 	if resetV6 {
-		clearJumps(i.routingV6)
+		invalidate(i.routingV6)
 	}
 }

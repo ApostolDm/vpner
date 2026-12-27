@@ -190,7 +190,10 @@ func TestParseChainRulesCountsDuplicates(t *testing.T) {
 -A VPN_DEFAULT -i br0 -j MARK --set-mark 125
 COMMIT
 `
-	counts := parseChainRules(strings.NewReader(save), chainPrerouting)
+	counts, err := parseChainRules(strings.NewReader(save), chainPrerouting)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if counts[preroutingJumpSpec(chainDefault, "br0")] != 2 {
 		t.Fatalf("duplicate jumps must be counted: %v", counts)
 	}
@@ -202,24 +205,27 @@ COMMIT
 	}
 }
 
-func TestRegisterXrayEntryPreservesJumps(t *testing.T) {
+func TestRegisterXrayEntryPreservesApplicationState(t *testing.T) {
 	t.Parallel()
 
 	m := NewIptablesManager(false, true, 3600, nil, []string{"br0"})
 	m.routingV4["vpner-Xray-xray1"] = vpnRoutingInfo{
-		VPNType:   vpnkind.Xray,
-		ChainName: buildChainName("vpner-Xray-xray1"),
-		Table:     tableMangle,
-		Port:      12345,
-		Ifaces:    []string{"br0"},
-		JumpRules: []jumpRule{newJumpRule("iptables", tableMangle, buildChainName("vpner-Xray-xray1"), "br0")},
+		VPNType:     vpnkind.Xray,
+		ChainName:   buildChainName("vpner-Xray-xray1"),
+		Table:       tableMangle,
+		Port:        12345,
+		Ifaces:      []string{"br0"},
+		XrayApplied: true,
 	}
 	m.registerXrayEntryLocked("vpner-Xray-xray1", 12345, []string{"br0"})
-	if len(m.routingV4["vpner-Xray-xray1"].JumpRules) != 1 {
+	if !m.routingV4["vpner-Xray-xray1"].XrayApplied {
 		t.Fatal("re-registering an unchanged xray entry must keep its applied jumps")
 	}
-	m.registerXrayEntryLocked("vpner-Xray-xray1", 23456, []string{"br0"})
-	if len(m.routingV4["vpner-Xray-xray1"].JumpRules) != 0 {
+	state := m.registerXrayEntryLocked("vpner-Xray-xray1", 23456, []string{"br0"})
+	if !state.Known || state.V4Applied {
+		t.Fatalf("port change must trigger a new batch, got %+v", state)
+	}
+	if m.routingV4["vpner-Xray-xray1"].XrayApplied {
 		t.Fatal("a port change must reset the applied jumps")
 	}
 }

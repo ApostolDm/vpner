@@ -83,8 +83,11 @@ func (i *IptablesManager) ClearDefaultTarget() error {
 	defer i.mu.Unlock()
 	prev := i.defaultTarget
 	i.defaultTarget = nil
-	i.ensureDefaultLocked()
-	if err := i.syncGuardLocked(false); err != nil {
+	err := i.ensureDefaultLocked()
+	if err == nil {
+		err = i.syncGuardLocked(false)
+	}
+	if err != nil {
 		i.defaultTarget = prev
 		i.updateGuardLocked()
 		i.ensureDefaultLocked()
@@ -131,47 +134,53 @@ func (i *IptablesManager) RefreshDefaultRoute() {
 		return
 	}
 	for _, fam := range i.defaultFamilies() {
-		spec, ok, _ := i.defaultSpecLocked(fam.f, fam.routing)
-		dirty := (ok && spec.key != fam.applied.key) || (!ok && fam.applied.table != "")
-		if fam.f.iptablesCmd == familyV4.iptablesCmd && i.defaultErr != nil {
-			dirty = true
-		}
-		if dirty {
-			i.ensureDefaultFamilyLocked(fam)
-		}
+		i.ensureDefaultFamilyLocked(fam, false)
 	}
 }
 
-func (i *IptablesManager) ensureDefaultLocked() {
+func (i *IptablesManager) ensureDefaultLocked() error {
+	var errs []error
 	for _, fam := range i.defaultFamilies() {
-		i.ensureDefaultFamilyLocked(fam)
+		if err := i.ensureDefaultFamilyLocked(fam, true); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
-func (i *IptablesManager) ensureDefaultFamilyLocked(fam defaultFamily) {
+func (i *IptablesManager) ensureDefaultFamilyLocked(fam defaultFamily, reorder bool) error {
 	spec, ok, err := i.defaultSpecLocked(fam.f, fam.routing)
 	if !ok {
-		i.removeDefaultLocked(fam)
+		err = errors.Join(err, i.removeDefaultLocked(fam))
 		i.setDefaultErrLocked(fam.f, err)
-		return
+		return err
 	}
-	if fam.applied.key != spec.key {
+	if !reorder && fam.applied.key == spec.key && (fam.f.iptablesCmd != familyV4.iptablesCmd || i.defaultErr == nil) {
+		return nil
+	}
+	changed := fam.applied.key != spec.key
+	if changed {
 		if fam.applied.table != "" && fam.applied.table != spec.table {
-			i.removeDefaultLocked(fam)
+			if err := i.removeDefaultLocked(fam); err != nil {
+				i.setDefaultErrLocked(fam.f, err)
+				return err
+			}
 		}
 		if err := i.buildDefaultChain(fam.f, spec); err != nil {
 			i.setAppliedLocked(fam, spec.table, "")
 			i.setDefaultErrLocked(fam.f, err)
-			return
+			return err
 		}
-		i.setAppliedLocked(fam, spec.table, spec.key)
-		logx.Infof("default route applied (%s table=%s)", fam.f.iptablesCmd, spec.table)
 	}
 	err = i.placeDefaultJump(fam.f, spec.table)
 	if err != nil {
 		i.setAppliedLocked(fam, spec.table, "")
+	} else if changed {
+		i.setAppliedLocked(fam, spec.table, spec.key)
+		logx.Infof("default route applied (%s table=%s)", fam.f.iptablesCmd, spec.table)
 	}
 	i.setDefaultErrLocked(fam.f, err)
+	return err
 }
 
 func (i *IptablesManager) setAppliedLocked(fam defaultFamily, table, key string) {
@@ -326,57 +335,46 @@ func ctdirMatch(ctdir bool) string {
 	return ""
 }
 
-func defaultMarkRules(ifaces, exceptions []string, mark int, connmark, ctdir bool) []string {
-	var rules []string
+// Keep the same guard order in MARK, TPROXY and REDIRECT chains. The
+// terminal actions are shared across LANs, while each rule remains scoped
+// to the corresponding interface.
+func defaultInterfaceRules(ifaces, exceptions []string, connmark bool, actions ...string) []string {
+	perIface := 1 + len(exceptions) + len(actions)
+	if connmark {
+		perIface++
+	}
+	rules := make([]string, 0, len(ifaces)*perIface)
 	for _, iface := range ifaces {
+		prefix := "-A " + chainDefault + " -i " + iface
 		if connmark {
-			rules = append(rules, fmt.Sprintf("-A %s -i %s -j CONNMARK --restore-mark --nfmask %s --ctmask %s",
-				chainDefault, iface, vpnerMarkMask, vpnerMarkMask))
+			rules = append(rules, prefix+" -j CONNMARK --restore-mark --nfmask "+vpnerMarkMask+" --ctmask "+vpnerMarkMask)
 		}
-		rules = append(rules, fmt.Sprintf("-A %s -i %s -m mark ! --mark 0/%s -j RETURN", chainDefault, iface, vpnerMarkMask))
+		rules = append(rules, prefix+" -m mark ! --mark 0/"+vpnerMarkMask+" -j RETURN")
 		for _, cidr := range exceptions {
-			rules = append(rules, fmt.Sprintf("-A %s -i %s -d %s -j RETURN", chainDefault, iface, cidr))
+			rules = append(rules, prefix+" -d "+cidr+" -j RETURN")
 		}
-		rules = append(rules, fmt.Sprintf("-A %s -i %s%s -j MARK --set-mark %d", chainDefault, iface, ctdirMatch(ctdir), mark))
-		if connmark {
-			rules = append(rules, fmt.Sprintf("-A %s -i %s -m mark --mark %d -j CONNMARK --save-mark --nfmask %s --ctmask %s",
-				chainDefault, iface, mark, vpnerMarkMask, vpnerMarkMask))
+		for _, action := range actions {
+			rules = append(rules, prefix+action)
 		}
 	}
 	return rules
+}
+
+func defaultMarkRules(ifaces, exceptions []string, mark int, connmark, ctdir bool) []string {
+	actions := []string{fmt.Sprintf("%s -j MARK --set-mark %d", ctdirMatch(ctdir), mark)}
+	if connmark {
+		actions = append(actions, fmt.Sprintf(" -m mark --mark %d -j CONNMARK --save-mark --nfmask %s --ctmask %s", mark, vpnerMarkMask, vpnerMarkMask))
+	}
+	return defaultInterfaceRules(ifaces, exceptions, connmark, actions...)
 }
 
 func defaultTProxyRules(ifaces, exceptions []string, port int, connmark, ctdir bool) []string {
-	var rules []string
-	for _, iface := range ifaces {
-		if connmark {
-			rules = append(rules, fmt.Sprintf("-A %s -i %s -j CONNMARK --restore-mark --nfmask %s --ctmask %s",
-				chainDefault, iface, vpnerMarkMask, vpnerMarkMask))
-		}
-		rules = append(rules, fmt.Sprintf("-A %s -i %s -m mark ! --mark 0/%s -j RETURN", chainDefault, iface, vpnerMarkMask))
-		for _, cidr := range exceptions {
-			rules = append(rules, fmt.Sprintf("-A %s -i %s -d %s -j RETURN", chainDefault, iface, cidr))
-		}
-		for _, proto := range []string{"tcp", "udp"} {
-			rules = append(rules, fmt.Sprintf(
-				"-A %s -i %s -p %s%s -j TPROXY --on-port %d --tproxy-mark %s",
-				chainDefault, iface, proto, ctdirMatch(ctdir), port, tproxyMark,
-			))
-		}
-	}
-	return rules
+	action := fmt.Sprintf("%s -j TPROXY --on-port %d --tproxy-mark %s", ctdirMatch(ctdir), port, tproxyMark)
+	return defaultInterfaceRules(ifaces, exceptions, connmark, " -p tcp"+action, " -p udp"+action)
 }
 
 func defaultRedirectRules(ifaces, exceptions []string, port int) []string {
-	var rules []string
-	for _, iface := range ifaces {
-		rules = append(rules, fmt.Sprintf("-A %s -i %s -m mark ! --mark 0/%s -j RETURN", chainDefault, iface, vpnerMarkMask))
-		for _, cidr := range exceptions {
-			rules = append(rules, fmt.Sprintf("-A %s -i %s -d %s -j RETURN", chainDefault, iface, cidr))
-		}
-		rules = append(rules, fmt.Sprintf("-A %s -i %s -p tcp -j REDIRECT --to-ports %d", chainDefault, iface, port))
-	}
-	return rules
+	return defaultInterfaceRules(ifaces, exceptions, false, fmt.Sprintf(" -p tcp -j REDIRECT --to-ports %d", port))
 }
 
 func (i *IptablesManager) buildDefaultChain(f ipFamily, spec defaultSpec) error {
@@ -408,7 +406,10 @@ func (i *IptablesManager) buildDefaultChain(f ipFamily, spec defaultSpec) error 
 }
 
 func (i *IptablesManager) placeDefaultJump(f ipFamily, table string) error {
-	counts := chainRuleCounts(f.iptablesCmd, table, chainPrerouting)
+	counts, err := chainRuleCounts(f, table, chainPrerouting)
+	if err != nil {
+		return err
+	}
 	for _, iface := range i.lanIfaces {
 		had := counts[preroutingJumpSpec(chainDefault, iface)]
 		if err := runWithRetry(f.iptablesCmd, "-t", table, "-A", chainPrerouting, "-i", iface, "-j", chainDefault); err != nil {
@@ -424,32 +425,30 @@ func (i *IptablesManager) placeDefaultJump(f ipFamily, table string) error {
 	if table != tableMangle || !i.tproxyEnabled {
 		return nil
 	}
-	existing := make(map[string]bool, len(counts))
-	for rule, n := range counts {
-		existing[rule] = n > 0
-	}
 	var udpIfaces []string
 	for _, iface := range i.collectRoutedIfaces() {
-		if existing[tproxySocketRuleSpecUDP(iface)] {
+		if counts[tproxySocketRuleSpecUDP(iface)] > 0 {
 			udpIfaces = append(udpIfaces, iface)
 		}
 	}
-	ensureUDPSocketDivert(f, existing, udpIfaces)
+	ensureUDPSocketDivert(f, counts, udpIfaces)
 	return nil
 }
 
-func (i *IptablesManager) removeDefaultLocked(fam defaultFamily) {
+func (i *IptablesManager) removeDefaultLocked(fam defaultFamily) error {
 	table := fam.applied.table
 	if table == "" {
-		return
+		return nil
 	}
-	counts := chainRuleCounts(fam.f.iptablesCmd, table, chainPrerouting)
+	counts, err := chainRuleCounts(fam.f, table, chainPrerouting)
+	if err != nil {
+		return err
+	}
 	for _, iface := range i.lanIfaces {
 		for n := counts[preroutingJumpSpec(chainDefault, iface)]; n > 0; n-- {
 			if err := runWithRetry(fam.f.iptablesCmd, "-t", table, "-D", chainPrerouting, "-i", iface, "-j", chainDefault); err != nil {
-				logx.Errorf("default route jump removal on %s failed, retrying later: %v", iface, err)
 				i.setAppliedLocked(fam, table, "")
-				return
+				return fmt.Errorf("remove default route jump on %s: %w", iface, err)
 			}
 		}
 	}
@@ -457,6 +456,7 @@ func (i *IptablesManager) removeDefaultLocked(fam defaultFamily) {
 	tryRun(fam.f.iptablesCmd, "-t", table, "-X", chainDefault)
 	logx.Infof("default route removed (%s table=%s)", fam.f.iptablesCmd, table)
 	i.setAppliedLocked(fam, "", "")
+	return nil
 }
 
 func (i *IptablesManager) resetDefaultLocked(table string, resetV4, resetV6 bool) {
@@ -466,19 +466,6 @@ func (i *IptablesManager) resetDefaultLocked(table string, resetV4, resetV6 bool
 	if resetV6 && (table == "" || i.defaultV6.table == table) {
 		i.setAppliedLocked(defaultFamily{familyV6, i.routingV6, &i.defaultV6}, i.defaultV6.table, "")
 	}
-}
-
-func (i *IptablesManager) defaultIntact(f ipFamily, table string) bool {
-	if !chainExists(f.iptablesCmd, table, chainDefault) {
-		return false
-	}
-	existing := listPreroutingRules(f.iptablesCmd, table)
-	for _, iface := range i.lanIfaces {
-		if !existing[preroutingJumpSpec(chainDefault, iface)] {
-			return false
-		}
-	}
-	return true
 }
 
 func probeCtdirSupport(f ipFamily) (supported, conclusive bool) {

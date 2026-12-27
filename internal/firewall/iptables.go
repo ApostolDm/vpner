@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,32 +16,15 @@ import (
 )
 
 type vpnRoutingInfo struct {
-	VPNType   vpnkind.Kind
-	Mark      int
-	TableID   int
-	Dev       string
-	ChainName string
-	Table     string
-	Port      int
-	Ifaces    []string
-	JumpRules []jumpRule
-}
-
-type jumpRule struct {
-	Cmd  string
-	Args []string
-}
-
-func (j jumpRule) deleteArgs() []string {
-	args := make([]string, len(j.Args))
-	copy(args, j.Args)
-	for idx, a := range args {
-		if a == "-A" {
-			args[idx] = "-D"
-			break
-		}
-	}
-	return args
+	VPNType     vpnkind.Kind
+	Mark        int
+	TableID     int
+	Dev         string
+	ChainName   string
+	Table       string
+	Port        int
+	Ifaces      []string
+	XrayApplied bool
 }
 
 type ipFamily struct {
@@ -180,7 +164,7 @@ func NewIptablesManager(ipv6Enabled, tproxyEnabled bool, ipsetEntryTimeout int, 
 		entryTimeout:  ipsetEntryTimeout,
 		exceptionsV4:  v4,
 		exceptionsV6:  v6,
-		lanIfaces:     lanIfaces,
+		lanIfaces:     slices.Clone(lanIfaces),
 	}
 }
 
@@ -235,8 +219,4 @@ func (i *IptablesManager) CleanupStaleState() {
 	if i.ipv6Enabled || commandExists(familyV6.iptablesSaveCmd) {
 		i.cleanupFamily(familyV6)
 	}
-}
-
-func isSupportedVPNType(vpnType vpnkind.Kind) bool {
-	return vpnkind.IsKnown(vpnType.String())
 }

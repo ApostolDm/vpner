@@ -59,18 +59,17 @@ func (i *IptablesManager) restoreForFamily(f ipFamily, routing map[string]vpnRou
 			}
 			xraySpecs = append(xraySpecs, ChainSpec{IPSetName: ipsetName, Port: info.Port, Ifaces: info.Ifaces})
 		default:
-			i.restoreMarkEntry(f, routing, ipsetName, info)
+			i.restoreMarkEntry(f, ipsetName, info)
 		}
 	}
 
 	return xraySpecs
 }
 
-func (i *IptablesManager) restoreMarkEntry(f ipFamily, routing map[string]vpnRoutingInfo, ipsetName string, info vpnRoutingInfo) {
+func (i *IptablesManager) restoreMarkEntry(f ipFamily, ipsetName string, info vpnRoutingInfo) {
 	logx.Infof("restore routing: vpn=%s ipset=%s chain=%s", info.VPNType, ipsetName, info.ChainName)
 
-	newJumps, err := i.applyMarkChain(f, info.ChainName, ipsetName, info.Mark, info.Ifaces)
-	if err != nil {
+	if err := i.applyMarkChain(f, info.ChainName, ipsetName, info.Mark, info.Ifaces); err != nil {
 		logx.Errorf("restore mark routing: %v", err)
 		return
 	}
@@ -85,7 +84,4 @@ func (i *IptablesManager) restoreMarkEntry(f ipFamily, routing map[string]vpnRou
 			logx.Warnf("restore route table %d dev %s: %v", info.TableID, info.Dev, err)
 		}
 	}
-
-	info.JumpRules = newJumps
-	routing[ipsetName] = info
 }

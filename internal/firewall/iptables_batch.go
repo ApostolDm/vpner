@@ -43,10 +43,9 @@ func (b *iptablesBatch) Commit() error {
 		b.table,
 	)
 
-	logx.Debugf(
-		"iptables batch rules:\n%s",
-		b.buf.String(),
-	)
+	if logx.DebugEnabled() {
+		logx.Debugf("iptables batch rules:\n%s", b.buf.String())
+	}
 
 	cmd := exec.Command(restore, "--noflush")
 	cmd.Stdin = bytes.NewReader(b.buf.Bytes())

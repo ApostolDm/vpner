@@ -140,7 +140,32 @@ func TestGuardNetns(t *testing.T) {
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{})
 	must(err)
 	defer listener.Close()
-	must(m.ApplyXray("xray1", listener.Addr().(*net.TCPAddr).Port))
+	port := listener.Addr().(*net.TCPAddr).Port
+	must(m.ApplyXray("xray1", 1))
+	must(m.ApplyXray("xray1", port))
+	xrayChain := buildChainName("vpner-Xray-xray1")
+	if !strings.Contains(command("iptables -t nat -S "+xrayChain), fmt.Sprintf("--to-ports %d", port)) {
+		t.Fatal("port change left stale REDIRECT rules")
+	}
+	if !m.RoutingIntact() {
+		t.Fatalf("healthy Xray chain rejected:\n%s", command("iptables-save -t nat"))
+	}
+	for _, damage := range []string{
+		"iptables -t nat -F " + xrayChain,
+		"iptables -t nat -D PREROUTING -i br0 -j " + xrayChain,
+		"iptables -t nat -A PREROUTING -i br0 -j " + xrayChain,
+		"iptables -t nat -F " + chainDefault,
+	} {
+		command(damage)
+		if m.RoutingIntact() {
+			t.Fatalf("missed partial ruleset reset: %s", damage)
+		}
+		m.ResetAfterFlush(tableNat, true, false)
+		m.RestoreRouting(tableNat, true, false)
+		if !m.RoutingIntact() {
+			t.Fatalf("failed to restore after %s:\n%s", damage, command("iptables-save -t nat"))
+		}
+	}
 	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.2")}, Timeout: time.Second}
 	tcp, err := dialer.Dial("tcp4", public+":443")
 	if err != nil {
@@ -148,7 +173,14 @@ func TestGuardNetns(t *testing.T) {
 	}
 	tcp.Close()
 	expect(public, "blocked") // UDP in REDIRECT mode
+	// Stop while a partial reset is pending. No stale or duplicate jump
+	// should survive even if the cached route is marked as unapplied.
+	command("iptables -t nat -A PREROUTING -i br0 -j " + xrayChain)
+	m.ResetAfterFlush(tableNat, true, false)
 	must(m.RemoveXrayChain("xray1"))
+	if strings.Contains(command("iptables-save -t nat"), xrayChain) {
+		t.Fatal("stale Xray chain after stop")
+	}
 	expect(public, "blocked")
 	prepared(dns.PrepareAnswers(dns.Policy("other.demo.test"), []net.IP{net.ParseIP(direct)}))
 	expect(direct, "blocked") // a shared IP is no longer safe to bypass
@@ -292,6 +324,41 @@ func TestGuardNetns(t *testing.T) {
 	prepared(dns.PrepareAnswers(dns.Policy("claude.ai"), []net.IP{net.ParseIP(shared)}))
 	checkTCP = true
 	expect(shared, "tun1")
+
+	t.Run("TPROXY", func(t *testing.T) {
+		if err := probeTProxyUserspace(familyV4); err != nil {
+			t.Skipf("kernel lacks TPROXY: %v", err)
+		}
+		manager := NewIptablesManager(false, true, 3600, nil, []string{"br0"})
+		const name = "vpner-Xray-probe"
+		if err := manager.ApplyXray("probe", 12000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.SetDefaultTarget(vpnkind.Xray, name); err != nil {
+			t.Fatal(err)
+		}
+		if !manager.RoutingIntact() {
+			snapshot, _ := tableSnapshot(familyV4, tableMangle)
+			t.Fatalf("healthy TPROXY chain rejected:\n%s", snapshot)
+		}
+		// A partial restore with a new port must not leave the old
+		// listener marked healthy while waiting for the watchdog.
+		if _, _, err := manager.PrepareXrayChain("probe", 12001, []string{"br0"}); err != nil {
+			t.Fatal(err)
+		}
+		if manager.RoutingIntact() {
+			t.Fatal("stale TPROXY port went undetected")
+		}
+		manager.RestoreRouting(tableMangle, true, false)
+		if !manager.RoutingIntact() {
+			snapshot, _ := tableSnapshot(familyV4, tableMangle)
+			t.Fatalf("TPROXY port not repaired:\n%s", snapshot)
+		}
+		manager.ShutdownXray()
+		if snapshot, err := tableSnapshot(familyV4, tableMangle); err != nil || strings.Contains(snapshot, chainDivert) {
+			t.Fatalf("left TPROXY socket rules after shutdown: %v\n%s", err, snapshot)
+		}
+	})
 }
 
 func TestIPSetNetns(t *testing.T) {

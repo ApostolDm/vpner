@@ -114,9 +114,12 @@ func tproxyLocalRoutingIntact(f ipFamily) bool {
 }
 
 func (i *IptablesManager) ensureMangleInputBypass(f ipFamily) error {
-	existing := listChainRules(f.iptablesCmd, tableMangle, chainInput)
+	existing, err := chainRuleCounts(f, tableMangle, chainInput)
+	if err != nil {
+		return err
+	}
 
-	if existing[inputBypassRuleSpec()] || existing[inputBypassRuleSpecHex()] {
+	if existing[inputBypassRuleSpec()] > 0 || existing[inputBypassRuleSpecHex()] > 0 {
 		return nil
 	}
 	insert := []string{"-t", tableMangle, "-I", chainInput, "1",
@@ -151,9 +154,9 @@ func cleanupGlobalSocketDivertRules(f ipFamily) {
 		"-p", "udp", "-m", "socket", "--transparent", "-j", chainDivert)
 }
 
-func ensureUDPSocketDivert(f ipFamily, existing map[string]bool, ifaces []string) {
+func ensureUDPSocketDivert(f ipFamily, existing map[string]int, ifaces []string) {
 	for _, iface := range ifaces {
-		hadRule := existing[tproxySocketRuleSpecUDP(iface)]
+		hadRule := existing[tproxySocketRuleSpecUDP(iface)] > 0
 		if err := runWithRetry(f.iptablesCmd, "-t", tableMangle, "-A", chainPrerouting,
 			"-i", iface, "-p", "udp", "-m", "socket", "--transparent", "-j", chainDivert); err != nil {
 			logx.Warnf("udp socket divert rule unavailable on %s (established UDP flows may drop on ipset expiry): %v", iface, err)
@@ -213,11 +216,20 @@ func (i *IptablesManager) cleanupTProxyIPRule(f ipFamily) {
 func (i *IptablesManager) cleanupTProxyInfraForFamily(f ipFamily) {
 	i.cleanupMangleInputBypass(f)
 	cleanupGlobalSocketDivertRules(f)
-	for _, iface := range i.collectRoutedIfaces() {
-		tryRun(f.iptablesCmd, "-t", tableMangle, "-D", chainPrerouting,
-			"-i", iface, "-p", "tcp", "-m", "socket", "--transparent", "-j", chainDivert)
-		tryRun(f.iptablesCmd, "-t", tableMangle, "-D", chainPrerouting,
-			"-i", iface, "-p", "udp", "-m", "socket", "--transparent", "-j", chainDivert)
+	// ShutdownXray removes the routing entries before removing the shared
+	// divert chain. Inspect live hooks, including duplicates after a flush.
+	counts, err := chainRuleCounts(f, tableMangle, chainPrerouting)
+	for _, iface := range i.lanIfaces {
+		for _, rule := range []string{tproxySocketRuleSpec(iface), tproxySocketRuleSpecUDP(iface)} {
+			n := counts[rule]
+			if err != nil {
+				n = 1
+			}
+			for range n {
+				args := append([]string{"-t", tableMangle, "-D"}, strings.Fields(rule)[1:]...)
+				tryRun(f.iptablesCmd, args...)
+			}
+		}
 	}
 	i.cleanupLegacyTProxySocketRule(f)
 	tryRun(f.iptablesCmd, "-t", tableMangle, "-F", chainDivert)
