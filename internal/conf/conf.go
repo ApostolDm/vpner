@@ -3,6 +3,8 @@ package conf
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"strings"
 
@@ -100,79 +102,54 @@ type FullConfig struct {
 	Runtime          RuntimeConfig  `yaml:"runtime"`
 }
 
-func CheckKnownFields(path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("failed to read config: %w", err)
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	var cfg FullConfig
-	if err := dec.Decode(&cfg); err != nil {
-		return fmt.Errorf("unknown or invalid keys (ignored): %w", err)
-	}
-	return nil
+// LoadFullConfig validates the file strictly for --check-config.
+func LoadFullConfig(path string) (*FullConfig, error) {
+	return load(path, nil)
 }
 
-func LoadFullConfig(path string) (*FullConfig, error) {
+// LoadForStartup preserves compatibility with old configs by warning about
+// unknown keys. Type errors and malformed YAML are always fatal.
+func LoadForStartup(path string, warn func(error)) (*FullConfig, error) {
+	return load(path, warn)
+}
+
+func load(path string, warn func(error)) (*FullConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config: %w", err)
 	}
 
 	var cfg FullConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse yaml: %w", err)
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		if _, unknownFields := err.(*yaml.TypeError); warn == nil || !unknownFields {
+			return nil, fmt.Errorf("invalid configuration: %w", err)
+		}
+		// Retry using the same bytes, only when strict decoding failed.
+		cfg = FullConfig{}
+		if parseErr := yaml.Unmarshal(data, &cfg); parseErr != nil {
+			return nil, fmt.Errorf("failed to parse yaml: %w", parseErr)
+		}
+		warn(fmt.Errorf("unknown keys (ignored): %w", err))
 	}
-
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		return nil, fmt.Errorf("expected a single YAML document")
+	}
+	if err := cfg.DNSServer.normalize(); err != nil {
+		return nil, err
+	}
+	if err := cfg.GRPC.normalize(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Network.normalize(); err != nil {
+		return nil, err
+	}
 	if cfg.UnblockRulesPath == "" {
 		cfg.UnblockRulesPath = "/opt/etc/vpner/vpner_unblock.yaml"
 	}
-	if cfg.DNSServer.Port == 0 {
-		cfg.DNSServer.Port = 53
-	}
-	if cfg.DNSServer.MaxConcurrentConn <= 0 {
-		cfg.DNSServer.MaxConcurrentConn = 100
-	}
-	if cfg.GRPC.TCP.Address == "" {
-		cfg.GRPC.TCP.Address = ":50051"
-	}
 	if cfg.DoH.CacheTTL == 0 {
 		cfg.DoH.CacheTTL = 300
-	}
-	for j, raw := range cfg.Network.Exclude {
-		pattern := matcher.Normalize(raw)
-		if matcher.Validate(pattern) != nil || matcher.Network(pattern).IsValid() || strings.Trim(pattern, "*.") == "" || strings.ContainsAny(pattern, ":@") {
-			return nil, fmt.Errorf("network.exclude: expected a domain or wildcard pattern, got %q", raw)
-		}
-		cfg.Network.Exclude[j] = pattern
-	}
-	cfg.Network.LANInterfaces = normalizeInterfaces(cfg.Network.LANInterfaces, cfg.Network.LANInterface)
-	if len(cfg.Network.LANInterfaces) == 0 {
-		cfg.Network.LANInterfaces = []string{"br0"}
-	}
-	switch {
-	case cfg.Network.IPSetEntryTimeout == 0:
-		cfg.Network.IPSetEntryTimeout = 3600
-	case cfg.Network.IPSetEntryTimeout < 0:
-		cfg.Network.IPSetEntryTimeout = 0
-	case cfg.Network.IPSetEntryTimeout < 60:
-		cfg.Network.IPSetEntryTimeout = 60
-	}
-	if cfg.Network.IPSetKeepaliveInterval < 0 {
-		cfg.Network.IPSetKeepaliveInterval = 0
-	}
-	switch {
-	case cfg.Network.ClampDNSTTL == 0:
-		cfg.Network.ClampDNSTTL = autoClampTTL(cfg.Network.IPSetEntryTimeout)
-	case cfg.Network.ClampDNSTTL < 0:
-		cfg.Network.ClampDNSTTL = 0
-	}
-	if cfg.Network.KillSwitch && cfg.Network.IPSetEntryTimeout > 0 {
-		// A client must re-query before a throttled ipset entry can expire.
-		if limit := autoClampTTL(cfg.Network.IPSetEntryTimeout); cfg.Network.ClampDNSTTL == 0 || cfg.Network.ClampDNSTTL > limit {
-			cfg.Network.ClampDNSTTL = limit
-		}
 	}
 	if cfg.Runtime.MemoryLimitMB == 0 {
 		cfg.Runtime.MemoryLimitMB = 64
@@ -182,6 +159,94 @@ func LoadFullConfig(path string) (*FullConfig, error) {
 	}
 
 	return &cfg, nil
+}
+
+func (cfg *ServerConfig) normalize() error {
+	if cfg.Port == 0 {
+		cfg.Port = 53
+	}
+	if cfg.Listen != "" {
+		port, err := listenPort("udp", cfg.Listen)
+		if err != nil {
+			return fmt.Errorf("dnsServer.listen: %w", err)
+		}
+		cfg.Port = port
+	}
+	// Explicit listen addresses may request an ephemeral port with :0.
+	if cfg.Port < 0 || cfg.Port > 65535 {
+		return fmt.Errorf("DNS port must be between 1 and 65535")
+	}
+	if cfg.MaxConcurrentConn <= 0 {
+		cfg.MaxConcurrentConn = 100
+	}
+	return nil
+}
+
+func listenPort(network, addr string) (int, error) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, err
+	}
+	if port == "" {
+		return 0, fmt.Errorf("missing port in address %q", addr)
+	}
+	return net.LookupPort(network, port)
+}
+
+func (cfg *GRPCConfig) normalize() error {
+	if cfg.TCP.Address == "" {
+		cfg.TCP.Address = ":50051"
+	}
+	if cfg.Unix.Enabled && strings.TrimSpace(cfg.Unix.Path) == "" {
+		return fmt.Errorf("grpc.unix.path is required when the Unix socket is enabled")
+	}
+	if tcp := cfg.TCP; tcp.Enabled {
+		if _, err := listenPort("tcp", tcp.Address); err != nil {
+			return fmt.Errorf("grpc.tcp.address: %w", err)
+		}
+		if tcp.TLS != (GRPCTLSConfig{}) && (tcp.TLS.Cert == "" || tcp.TLS.Key == "") {
+			return fmt.Errorf("grpc.tcp.tls requires both cert and key")
+		}
+	}
+	return nil
+}
+
+func (cfg *NetworkConfig) normalize() error {
+	for j, raw := range cfg.Exclude {
+		pattern := matcher.Normalize(raw)
+		if matcher.Validate(pattern) != nil || matcher.Network(pattern).IsValid() || strings.Trim(pattern, "*.") == "" || strings.ContainsAny(pattern, ":@") {
+			return fmt.Errorf("network.exclude: expected a domain or wildcard pattern, got %q", raw)
+		}
+		cfg.Exclude[j] = pattern
+	}
+	cfg.LANInterfaces = normalizeInterfaces(cfg.LANInterfaces, cfg.LANInterface)
+	if len(cfg.LANInterfaces) == 0 {
+		cfg.LANInterfaces = []string{"br0"}
+	}
+	switch {
+	case cfg.IPSetEntryTimeout == 0:
+		cfg.IPSetEntryTimeout = 3600
+	case cfg.IPSetEntryTimeout < 0:
+		cfg.IPSetEntryTimeout = 0
+	case cfg.IPSetEntryTimeout < 60:
+		cfg.IPSetEntryTimeout = 60
+	}
+	if cfg.IPSetKeepaliveInterval < 0 {
+		cfg.IPSetKeepaliveInterval = 0
+	}
+	switch {
+	case cfg.ClampDNSTTL == 0:
+		cfg.ClampDNSTTL = autoClampTTL(cfg.IPSetEntryTimeout)
+	case cfg.ClampDNSTTL < 0:
+		cfg.ClampDNSTTL = 0
+	}
+	if cfg.KillSwitch && cfg.IPSetEntryTimeout > 0 {
+		// A client must re-query before a throttled ipset entry can expire.
+		if limit := autoClampTTL(cfg.IPSetEntryTimeout); cfg.ClampDNSTTL == 0 || cfg.ClampDNSTTL > limit {
+			cfg.ClampDNSTTL = limit
+		}
+	}
+	return nil
 }
 
 func autoClampTTL(entryTimeout int) int {

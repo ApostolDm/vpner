@@ -52,11 +52,11 @@ func main() {
 		return
 	}
 	if checkConfig {
-		if _, err := conf.LoadFullConfig(configFile); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+		cfg, err := conf.LoadFullConfig(configFile)
+		if err == nil && !cfg.GRPC.TCP.Enabled && !cfg.GRPC.Unix.Enabled {
+			err = errors.New("no gRPC listeners configured")
 		}
-		if err := conf.CheckKnownFields(configFile); err != nil {
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -85,20 +85,15 @@ func main() {
 }
 
 func run(ctx context.Context, configFile string) error {
-	cfg, err := conf.LoadFullConfig(configFile)
+	cfg, err := conf.LoadForStartup(configFile, func(err error) {
+		logx.Warnf("config: %v", err)
+	})
 	if err != nil {
 		return err
-	}
-	if err := conf.CheckKnownFields(configFile); err != nil {
-		logx.Warnf("config: %v", err)
 	}
 	applyRuntimeLimits(cfg.Runtime)
 
-	rt, err := agent.New(*cfg)
-	if err != nil {
-		return err
-	}
-	return rt.Run(ctx)
+	return agent.Run(ctx, *cfg)
 }
 
 func applyRuntimeLimits(rc conf.RuntimeConfig) {

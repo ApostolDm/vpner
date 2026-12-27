@@ -7,12 +7,11 @@ import (
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/conf"
-	firewall "github.com/ApostolDmitry/vpner/internal/firewall"
+	"github.com/ApostolDmitry/vpner/internal/firewall"
 	"github.com/ApostolDmitry/vpner/internal/logx"
-	proxysvc "github.com/ApostolDmitry/vpner/internal/proxysvc"
+	"github.com/ApostolDmitry/vpner/internal/proxysvc"
 	"github.com/ApostolDmitry/vpner/internal/resolver"
-	rpc "github.com/ApostolDmitry/vpner/internal/rpc"
-	"golang.org/x/sync/errgroup"
+	"github.com/ApostolDmitry/vpner/internal/rpc"
 )
 
 const (
@@ -21,7 +20,7 @@ const (
 	watchdogMaxThreshold     = 32
 )
 
-type Runtime struct {
+type runtime struct {
 	cfg conf.FullConfig
 
 	dnsService *resolver.Service
@@ -29,81 +28,61 @@ type Runtime struct {
 	serverImpl *rpc.VpnerServer
 	upstream   *resolver.Upstream
 	keepalive  *firewall.KeepaliveSweeper
-
-	grpcServers []*grpcInstance
-	shutdown    sync.Once
 }
 
-func New(cfg conf.FullConfig) (*Runtime, error) {
-	graph, err := buildRuntimeGraph(cfg)
-	if err != nil {
-		return nil, err
+// Run reserves the management endpoints before changing router state. A
+// second daemon must fail here without disturbing the one already serving.
+func Run(ctx context.Context, cfg conf.FullConfig) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
-	return &Runtime{
-		cfg:        cfg,
-		dnsService: graph.dnsService,
-		xraySvc:    graph.xraySvc,
-		serverImpl: graph.grpcServer,
-		upstream:   graph.upstream,
-		keepalive:  graph.keepalive,
-	}, nil
+	servers, err := buildGRPCServers(cfg.GRPC)
+	if err != nil {
+		return err
+	}
+	r, err := newRuntime(cfg)
+	if err != nil {
+		stopGRPC(servers)
+		return err
+	}
+	defer r.shutdown()
+	return r.run(ctx, servers)
 }
 
-func (r *Runtime) Run(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+func (r *runtime) run(ctx context.Context, servers []*grpcInstance) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel(nil)
+		stopGRPC(servers)
+		workers.Wait()
+	}()
 
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	r.serverImpl.RestoreMarkRouting("")
-
 	if r.cfg.DNSServer.Running {
 		logx.Infof("Auto-starting DNS server")
 		if err := r.dnsService.Start(); err != nil {
 			return fmt.Errorf("failed to start DNS server: %w", err)
 		}
 	}
-
 	if err := r.xraySvc.StartAuto(ctx); err != nil && ctx.Err() == nil {
 		logx.Errorf("Failed to autostart xray chains: %v", err)
 	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	r.serverImpl.RestoreXrayRouting(true, true, "")
 
-	servers, err := r.buildGRPCServers()
-	if err != nil {
-		r.shutdownRuntime()
-		return err
-	}
-	r.grpcServers = servers
-
-	grp, _ := errgroup.WithContext(ctx)
-	for _, inst := range r.grpcServers {
-		grp.Go(inst.Serve)
-	}
-
-	go r.runWatchdog(ctx)
+	workers.Go(func() { r.runWatchdog(ctx) })
 	if r.keepalive != nil {
-		go r.runKeepalive(ctx)
+		workers.Go(func() { r.runKeepalive(ctx) })
 	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- grp.Wait()
-	}()
-
-	select {
-	case <-ctx.Done():
-		logx.Warnf("Context cancelled, shutting down runtime")
-		r.shutdownRuntime()
-		if err := <-errCh; err != nil {
-			logx.Debugf("gRPC listeners stopped with: %v", err)
-		}
-		return ctx.Err()
-	case err := <-errCh:
-		if err != nil {
-			logx.Errorf("gRPC listener exited: %v", err)
-		}
-		r.shutdownRuntime()
-		return err
-	}
+	startGRPC(servers, r.serverImpl, &workers, cancel)
+	<-ctx.Done()
+	return context.Cause(ctx)
 }
 
 type backoff struct {
@@ -131,7 +110,7 @@ func (b *backoff) due() bool {
 	return true
 }
 
-func (r *Runtime) runWatchdog(ctx context.Context) {
+func (r *runtime) runWatchdog(ctx context.Context) {
 	defer logx.Recover("routing watchdog")
 	interval := defaultReconcileInterval
 	switch n := r.cfg.Network.ReconcileInterval; {
@@ -180,7 +159,7 @@ func (r *Runtime) runWatchdog(ctx context.Context) {
 	}
 }
 
-func (r *Runtime) runKeepalive(ctx context.Context) {
+func (r *runtime) runKeepalive(ctx context.Context) {
 	defer logx.Recover("ipset keepalive")
 	ticker := time.NewTicker(r.keepalive.Interval())
 	defer ticker.Stop()
@@ -197,31 +176,11 @@ func (r *Runtime) runKeepalive(ctx context.Context) {
 	}
 }
 
-func (r *Runtime) buildGRPCServers() ([]*grpcInstance, error) {
-	listeners, err := newGRPCListenerBuilder(r.cfg.GRPC, r.serverImpl).Build()
-	if err != nil {
-		return nil, err
-	}
-	for _, inst := range listeners {
-		logx.Infof("gRPC listening on %s (%s)", inst.address, inst.network)
-	}
-	return listeners, nil
-}
-
-func (r *Runtime) shutdownRuntime() {
-	r.shutdown.Do(func() {
-		for _, inst := range r.grpcServers {
-			inst.Stop()
-		}
-		r.grpcServers = nil
-
-		logx.Infof("Stopping DNS service")
-		r.dnsService.Stop()
-
-		r.serverImpl.DisableAllXrayRouting()
-		logx.Infof("Stopping all Xray chains")
-		r.xraySvc.StopAll()
-
-		r.upstream.Close()
-	})
+func (r *runtime) shutdown() {
+	logx.Infof("Stopping DNS service")
+	r.dnsService.Stop()
+	r.serverImpl.DisableAllXrayRouting()
+	logx.Infof("Stopping all Xray chains")
+	r.xraySvc.StopAll()
+	r.upstream.Close()
 }

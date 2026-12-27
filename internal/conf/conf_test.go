@@ -179,14 +179,55 @@ func TestKillSwitchAndExclude(t *testing.T) {
 
 func TestShippedConfig(t *testing.T) {
 	path := filepath.Join("..", "..", "vpner.yaml")
-	if err := CheckKnownFields(path); err != nil {
-		t.Fatal(err)
-	}
 	cfg, err := LoadFullConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !cfg.Network.KillSwitch || len(cfg.Network.Exclude) != 0 || cfg.GRPC.TCP.Enabled || !cfg.GRPC.Unix.Enabled {
 		t.Fatal("unsafe installation defaults")
+	}
+}
+
+func TestStartupUnknownKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := "dnsServer:\n  listen: '[::1]:5353'\n  obsolete: true\ngrpc:\n  tcp:\n    enabled: true\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFullConfig(path); err == nil {
+		t.Fatal("strict check ignored an unknown key")
+	}
+	var warning error
+	cfg, err := LoadForStartup(path, func(err error) { warning = err })
+	if err != nil || warning == nil || cfg.DNSServer.Port != 5353 {
+		t.Fatalf("startup = %v, %v, warning = %v", cfg, err, warning)
+	}
+}
+
+func TestInvalidConfigRejectedAtStartup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, body := range []string{
+		"dnsServer: {port: 65536}",
+		"dnsServer: {port: text}",
+		"dnsServer: {listen: 'localhost'}",
+		"dnsServer: {listen: '127.0.0.1:'}",
+		"grpc: {tcp: {enabled: true, address: '127.0.0.1:'}}",
+		"grpc: {unix: {enabled: true}}",
+		"grpc: {tcp: {enabled: true, tls: {key: key.pem}}}",
+		"network: {}\n---\nnetwork: {kill-switch: true}",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadForStartup(path, func(error) {}); err == nil {
+			t.Errorf("accepted %q", body)
+		}
+	}
+}
+
+func TestExplicitDynamicListenPort(t *testing.T) {
+	cfg := ServerConfig{Listen: "127.0.0.1:0"}
+	if err := cfg.normalize(); err != nil || cfg.Port != 0 {
+		t.Fatalf("explicit ephemeral listener: got %d, %v", cfg.Port, err)
 	}
 }

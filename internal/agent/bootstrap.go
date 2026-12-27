@@ -2,36 +2,27 @@ package agent
 
 import (
 	"fmt"
-	"log"
 	"path/filepath"
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/buildinfo"
 	"github.com/ApostolDmitry/vpner/internal/conf"
-	firewall "github.com/ApostolDmitry/vpner/internal/firewall"
+	"github.com/ApostolDmitry/vpner/internal/firewall"
 	"github.com/ApostolDmitry/vpner/internal/logx"
-	netif "github.com/ApostolDmitry/vpner/internal/netif"
-	proxy "github.com/ApostolDmitry/vpner/internal/proxy"
-	proxysvc "github.com/ApostolDmitry/vpner/internal/proxysvc"
+	"github.com/ApostolDmitry/vpner/internal/netif"
+	"github.com/ApostolDmitry/vpner/internal/proxy"
+	"github.com/ApostolDmitry/vpner/internal/proxysvc"
 	"github.com/ApostolDmitry/vpner/internal/resolver"
-	rpc "github.com/ApostolDmitry/vpner/internal/rpc"
+	"github.com/ApostolDmitry/vpner/internal/rpc"
 )
 
-type runtimeGraph struct {
-	dnsService *resolver.Service
-	xraySvc    *proxysvc.Service
-	grpcServer *rpc.VpnerServer
-	upstream   *resolver.Upstream
-	keepalive  *firewall.KeepaliveSweeper
-}
-
-func buildRuntimeGraph(cfg conf.FullConfig) (*runtimeGraph, error) {
+func newRuntime(cfg conf.FullConfig) (*runtime, error) {
 	ipsetRegistry := firewall.NewIPSetRegistry()
 
 	tproxyEnabled := cfg.Network.EnableTProxy
 	if tproxyEnabled {
 		if err := firewall.EnsureTProxySupport(cfg.Network.EnableIPv6); err != nil {
-			log.Printf("WARNING: TPROXY disabled, falling back to REDIRECT (TCP only: UDP traffic will NOT be proxied): %v", err)
+			logx.Warnf("TPROXY disabled, falling back to REDIRECT (TCP only: UDP traffic will NOT be proxied): %v", err)
 			tproxyEnabled = false
 		}
 	}
@@ -113,10 +104,11 @@ func buildRuntimeGraph(cfg conf.FullConfig) (*runtimeGraph, error) {
 	}
 	iptables.CleanupStaleState()
 
-	return &runtimeGraph{
+	return &runtime{
+		cfg:        cfg,
 		dnsService: dnsSvc,
 		xraySvc:    xraySvc,
-		grpcServer: srv,
+		serverImpl: srv,
 		upstream:   upstream,
 		keepalive:  keepalive,
 	}, nil

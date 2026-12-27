@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,71 +33,55 @@ type grpcInstance struct {
 	lis     net.Listener
 }
 
-type grpcListenerBuilder struct {
-	cfg     conf.GRPCConfig
-	handler grpcpb.VpnerManagerServer
-}
-
-func newGRPCListenerBuilder(cfg conf.GRPCConfig, handler grpcpb.VpnerManagerServer) grpcListenerBuilder {
-	return grpcListenerBuilder{cfg: cfg, handler: handler}
-}
-
-func (b grpcListenerBuilder) Build() ([]*grpcInstance, error) {
-	if b.handler == nil {
-		return nil, fmt.Errorf("nil gRPC handler")
-	}
-	if b.cfg.TCP.Enabled && b.cfg.TCP.Auth && b.cfg.Auth.Password == "" {
-
+func buildGRPCServers(cfg conf.GRPCConfig) ([]*grpcInstance, error) {
+	if cfg.TCP.Enabled && cfg.TCP.Auth && cfg.Auth.Password == "" {
 		logx.Warnf("grpc.tcp.auth is enabled but grpc.auth.password is empty: all TCP clients will be rejected")
 	}
-
 	var result []*grpcInstance
-	closeAll := func() {
-		for _, inst := range result {
-			inst.Stop()
-		}
-	}
-
-	if b.cfg.TCP.Enabled {
-		inst, err := newGRPCInstance("tcp", b.cfg.TCP.Address, b.cfg.TCP.Auth, b.cfg.Auth.Password, &b.cfg.TCP.TLS, b.handler)
+	if cfg.TCP.Enabled {
+		inst, err := newGRPCInstance("tcp", cfg.TCP.Address, cfg.TCP.Auth, cfg.Auth.Password, &cfg.TCP.TLS)
 		if err != nil {
-			closeAll()
 			return nil, err
 		}
 		result = append(result, inst)
 	}
-
-	if b.cfg.Unix.Enabled {
-		inst, err := newGRPCInstance("unix", b.cfg.Unix.Path, false, b.cfg.Auth.Password, nil, b.handler)
+	if cfg.Unix.Enabled {
+		inst, err := newGRPCInstance("unix", cfg.Unix.Path, false, "", nil)
 		if err != nil {
-			closeAll()
+			stopGRPC(result)
 			return nil, err
 		}
 		result = append(result, inst)
 	}
-
 	if len(result) == 0 {
 		return nil, fmt.Errorf("no gRPC listeners configured")
 	}
 	return result, nil
 }
 
-func newGRPCInstance(network, addr string, authRequired bool, password string, tlsCfg *conf.GRPCTLSConfig, handler grpcpb.VpnerManagerServer) (*grpcInstance, error) {
-	if network == "unix" {
-		_ = os.Remove(addr)
+// Report the first listener exit immediately so the owner can shut down
+// the others. Waiting for all listeners to exit first would deadlock.
+func startGRPC(servers []*grpcInstance, handler grpcpb.VpnerManagerServer, workers *sync.WaitGroup, cancel context.CancelCauseFunc) {
+	for _, inst := range servers {
+		grpcpb.RegisterVpnerManagerServer(inst.server, handler)
+		logx.Infof("gRPC listening on %s (%s)", inst.address, inst.network)
+		workers.Go(func() { cancel(inst.Serve()) })
 	}
+}
+
+func stopGRPC(servers []*grpcInstance) {
+	var wg sync.WaitGroup
+	for _, inst := range servers {
+		wg.Go(inst.Stop)
+	}
+	wg.Wait()
+}
+
+func newGRPCInstance(network, addr string, authRequired bool, password string, tlsCfg *conf.GRPCTLSConfig) (*grpcInstance, error) {
 	lis, err := listenRestricted(network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen error (%s): %w", network, err)
 	}
-	if network == "unix" {
-
-		if err := os.Chmod(addr, 0600); err != nil {
-			_ = lis.Close()
-			return nil, fmt.Errorf("chmod unix socket: %w", err)
-		}
-	}
-
 	unary := []grpc.UnaryServerInterceptor{recoveryUnary}
 	stream := []grpc.StreamServerInterceptor{recoveryStream}
 	if authRequired {
@@ -104,6 +89,9 @@ func newGRPCInstance(network, addr string, authRequired bool, password string, t
 		stream = append(stream, streamAuthInterceptor(password))
 	}
 	opts := []grpc.ServerOption{
+		// Even a forced Stop waits for unfinished HTTP/2 handshakes. The
+		// gRPC default (120s) exceeds the router's shutdown grace period.
+		grpc.ConnectionTimeout(gracefulStopTimeout),
 		grpc.ChainUnaryInterceptor(unary...),
 		grpc.ChainStreamInterceptor(stream...),
 	}
@@ -114,13 +102,10 @@ func newGRPCInstance(network, addr string, authRequired bool, password string, t
 		opts = append(opts, grpc.Creds(creds))
 	}
 
-	s := grpc.NewServer(opts...)
-	grpcpb.RegisterVpnerManagerServer(s, handler)
-
 	return &grpcInstance{
 		network: network,
 		address: addr,
-		server:  s,
+		server:  grpc.NewServer(opts...),
 		lis:     lis,
 	}, nil
 }
@@ -129,9 +114,65 @@ func listenRestricted(network, addr string) (net.Listener, error) {
 	if network != "unix" {
 		return net.Listen(network, addr)
 	}
+	// Only reclaim a stale socket. Never unlink a regular file, a symlink
+	// or an active daemon's management endpoint.
+	if info, err := os.Lstat(addr); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%s is not a Unix socket", addr)
+		}
+		conn, err := net.DialTimeout("unix", addr, time.Second)
+		if err == nil {
+			conn.Close()
+			return nil, fmt.Errorf("%s is already in use", addr)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if current, err := os.Lstat(addr); err != nil || !os.SameFile(info, current) {
+			return nil, fmt.Errorf("socket changed while checking %s", addr)
+		}
+		if err := os.Remove(addr); err != nil {
+			return nil, err
+		}
+	}
 	old := syscall.Umask(0o177)
 	defer syscall.Umask(old)
-	return net.Listen(network, addr)
+	lis, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: addr})
+	if err != nil {
+		return nil, err
+	}
+	lis.SetUnlinkOnClose(false)
+	info, err := os.Lstat(addr)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		_ = lis.Close()
+		return nil, fmt.Errorf("socket path changed while binding %s", addr)
+	}
+	owned := &ownedUnixListener{UnixListener: lis, path: addr, info: info}
+	if info.Mode().Perm() != 0600 {
+		if err := os.Chmod(addr, 0600); err != nil {
+			_ = owned.Close()
+			return nil, fmt.Errorf("chmod unix socket: %w", err)
+		}
+	}
+	return owned, nil
+}
+
+// net.UnixListener unlinks the path on close even if another file or
+// a replacement daemon has taken that path in the meantime.
+type ownedUnixListener struct {
+	*net.UnixListener
+	path   string
+	info   os.FileInfo
+	unlink sync.Once
+}
+
+func (l *ownedUnixListener) Close() error {
+	l.unlink.Do(func() {
+		if info, err := os.Lstat(l.path); err == nil && os.SameFile(info, l.info) {
+			_ = os.Remove(l.path)
+		}
+	})
+	return l.UnixListener.Close()
 }
 
 func (g *grpcInstance) Serve() error {
@@ -160,9 +201,6 @@ func (g *grpcInstance) Stop() {
 		<-done
 	}
 	_ = g.lis.Close()
-	if g.network == "unix" {
-		_ = os.Remove(g.address)
-	}
 }
 
 func recoveryUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
@@ -205,7 +243,6 @@ func streamAuthInterceptor(password string) grpc.StreamServerInterceptor {
 
 func checkAuth(ctx context.Context, expected string) bool {
 	if expected == "" {
-
 		return false
 	}
 	md, ok := metadata.FromIncomingContext(ctx)
