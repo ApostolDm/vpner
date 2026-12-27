@@ -17,9 +17,10 @@ func cloneIPs(ips []net.IP) []net.IP {
 	return out
 }
 
+// dedupeIPs compacts a newly assembled list in place, preserving order.
 func dedupeIPs(ips []net.IP) []net.IP {
 	seen := make(map[netip.Addr]struct{}, len(ips))
-	out := make([]net.IP, 0, len(ips))
+	out := ips[:0]
 	for _, ip := range ips {
 		key, ok := netip.AddrFromSlice(ip)
 		if !ok {
@@ -32,6 +33,7 @@ func dedupeIPs(ips []net.IP) []net.IP {
 		seen[key] = struct{}{}
 		out = append(out, ip)
 	}
+	clear(ips[len(out):])
 	return out
 }
 

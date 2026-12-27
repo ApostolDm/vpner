@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -36,11 +35,6 @@ type queryMetrics struct {
 }
 
 const defaultCustomResolveTimeout = 3 * time.Second
-
-type compiledResolverRule struct {
-	Upstream string
-	Pattern  string
-}
 
 type IPSyncer interface {
 	Policy(domain string) firewall.DNSPolicy
@@ -93,61 +87,7 @@ func newServer(cfg conf.ServerConfig, ipManager IPSyncer, resolver *Upstream, ru
 	return s
 }
 
-func compileResolvers(config map[string][]string) []compiledResolverRule {
-	var rules []compiledResolverRule
-	for resolverAddr, entries := range config {
-		for _, raw := range entries {
-			if err := matcher.Validate(raw); err != nil {
-				logx.Errorf("invalid customResolve pattern %q: %v", raw, err)
-				continue
-			}
-			rules = append(rules, compiledResolverRule{
-				Upstream: normalizeResolverAddr(resolverAddr),
-				Pattern:  matcher.Normalize(raw),
-			})
-		}
-	}
-	return rules
-}
-
-func (s *Server) Run(ctx context.Context) error {
-	handler := dns.HandlerFunc(s.handleDNSRequest)
-
-	addr := s.config.Listen
-	if addr == "" {
-		addr = ":" + strconv.Itoa(s.config.Port)
-	}
-	s.udpServer = &dns.Server{Addr: addr, Net: "udp", Handler: handler, UDPSize: 1232}
-	s.tcpServer = &dns.Server{Addr: addr, Net: "tcp", Handler: handler}
-	if s.notifyStarted != nil {
-		s.udpServer.NotifyStartedFunc = s.notifyStarted
-	}
-
-	go func() {
-		<-ctx.Done()
-		logx.Debugf("DNS server shutdown initiated")
-		if err := s.udpServer.Shutdown(); err != nil {
-			logx.Debugf("DNS udp shutdown: %v", err)
-		}
-		if err := s.tcpServer.Shutdown(); err != nil {
-			logx.Debugf("DNS tcp shutdown: %v", err)
-		}
-	}()
-
-	logx.Infof("DNS server starting on port %d", s.config.Port)
-	go func() {
-		if err := s.tcpServer.ListenAndServe(); err != nil {
-			logx.Warnf("TCP DNS server exited: %v", err)
-		}
-	}()
-	return s.udpServer.ListenAndServe()
-}
-
-func (s *Server) SetNotifyStartedFunc(fn func()) {
-	s.notifyStarted = fn
-}
-
-func (s *Server) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
+func (s *Server) handleDNSRequest(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) {
 	responded := false
 	reply := func(m *dns.Msg) {
 		responded = true
@@ -193,7 +133,10 @@ func (s *Server) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	msg, err := s.lookup(r, custom)
+	msg, err := s.lookup(ctx, r, custom)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		logx.Warnf("DNS lookup failed: %v", err)
 		servfail()
@@ -246,7 +189,7 @@ func (s *Server) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 
 // Coalesce only the upstream lookup. Each client gets a private response
 // and runs the current routing policy, including on cache hits.
-func (s *Server) lookup(r *dns.Msg, custom string) (*dns.Msg, error) {
+func (s *Server) lookup(ctx context.Context, r *dns.Msg, custom string) (*dns.Msg, error) {
 	key := cacheKey(r)
 	if custom != "" {
 		// Never share private answers with DoH or a different resolver.
@@ -277,19 +220,20 @@ func (s *Server) lookup(r *dns.Msg, custom string) (*dns.Msg, error) {
 		var err error
 		if custom != "" {
 			query.Id = dns.Id()
-			msg, err = exchangeDNS(custom, query, s.customTimeout, false)
+			msg, err = exchangeDNS(ctx, custom, query, s.customTimeout, false)
 			s.metrics.custom.Add(1)
+			if err == nil && !validReply(query, msg) {
+				return nil, fmt.Errorf("invalid or truncated custom DNS reply")
+			}
 		} else {
-			msg, err = s.resolver.forwardQuery(context.Background(), query)
+			msg, err = s.resolver.forwardQuery(ctx, query)
 			s.metrics.doh.Add(1)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if !validReply(query, msg) {
-			return nil, fmt.Errorf("mismatched upstream DNS reply")
-		}
 		stripClientOptions(msg)
+		clampNegativeSOA(msg)
 		if s.cache != nil {
 			s.cache.store(key, msg, custom != "")
 		}
@@ -331,26 +275,6 @@ func clampMsgTTL(m *dns.Msg, limit uint32) {
 			}
 		}
 	}
-}
-
-func normalizeResolverAddr(addr string) string {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return addr
-	}
-	if _, _, err := net.SplitHostPort(addr); err != nil {
-		return net.JoinHostPort(addr, "53")
-	}
-	return addr
-}
-
-func matchCustomResolver(rules []compiledResolverRule, domain string) string {
-	for _, rule := range rules {
-		if matcher.Match(rule.Pattern, domain) {
-			return rule.Upstream
-		}
-	}
-	return ""
 }
 
 func extractDomain(msg *dns.Msg) string {

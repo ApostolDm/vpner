@@ -3,11 +3,13 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/conf"
 	"github.com/ApostolDmitry/vpner/internal/logx"
+	"github.com/ApostolDmitry/vpner/internal/matcher"
 	"github.com/miekg/dns"
 )
 
@@ -20,7 +22,6 @@ type Service struct {
 	server      *Server
 	cancel      context.CancelFunc
 	done        chan struct{}
-	running     bool
 }
 
 func NewService(cfg conf.ServerConfig, syncer IPSyncer, upstream *Upstream) *Service {
@@ -29,89 +30,85 @@ func NewService(cfg conf.ServerConfig, syncer IPSyncer, upstream *Upstream) *Ser
 
 // Skip private and custom names in the public DoH pre-warm job.
 func (d *Service) CanPreload(host string) bool {
-	return !localOnly(host, dns.TypeA) && matchCustomResolver(d.customRules, host) == ""
+	host = matcher.Normalize(host)
+	return host != "" && !localOnly(host, dns.TypeA) && matchCustomResolver(d.customRules, host) == ""
 }
 
 func (d *Service) Start() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	if d.running {
+	if d.runningLocked() {
 		return nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	d.cancel = cancel
-	d.done = make(chan struct{})
-	d.server = newServer(d.cfg, d.syncer, d.upstream, d.customRules)
-
-	started := make(chan struct{})
-	errCh := make(chan error, 1)
-	d.server.SetNotifyStartedFunc(func() {
-		select {
-		case <-started:
-		default:
-			close(started)
-		}
-	})
-
-	server, done := d.server, d.done
+	server := newServer(d.cfg, d.syncer, d.upstream, d.customRules)
+	started, done := make(chan struct{}), make(chan struct{})
+	server.SetNotifyStartedFunc(func() { close(started) })
+	var err error
 	go func() {
 		defer close(done)
 		defer cancel()
-		if err := server.Run(ctx); err != nil {
+		err = server.Run(ctx)
+		if err != nil {
 			logx.Errorf("DNS server exited: %v", err)
-			select {
-			case errCh <- err:
-			default:
-			}
 		}
-		d.mu.Lock()
-		if d.server == server {
-			d.running = false
-		}
-		d.mu.Unlock()
 	}()
 
 	select {
-	case err := <-errCh:
-		cancel()
-		d.cancel = nil
+	case <-done:
 		return fmt.Errorf("dns server failed to start: %w", err)
-	case <-started:
-		d.running = true
-		logx.Infof("DNS server listening on :%d", d.cfg.Port)
 	case <-time.After(2 * time.Second):
-		d.running = true
-		logx.Warnf("DNS server start confirmation timeout; assuming running on :%d", d.cfg.Port)
+		cancel()
+		return fmt.Errorf("dns server startup timed out")
+	case <-started:
+		d.server, d.cancel, d.done = server, cancel, done
+		logx.Infof("DNS server listening on %s", server.udpServer.PacketConn.LocalAddr())
+		return nil
 	}
-	return nil
 }
 
 func (d *Service) Stop() {
+	// Serialize Stop and Start so a restart never races an old listener.
 	d.mu.Lock()
-	done := d.done
-	if d.cancel != nil {
-		d.cancel()
-		d.cancel = nil
-		logx.Infof("DNS server shutdown requested")
+	defer d.mu.Unlock()
+	if d.cancel == nil {
+		return
 	}
-	d.running = false
-	d.mu.Unlock()
+	d.cancel()
+	d.cancel = nil
+	select {
+	case <-d.done:
+	case <-time.After(5 * time.Second):
+		logx.Warnf("DNS server shutdown timed out after 5s")
+	}
+}
 
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			logx.Warnf("DNS server shutdown timed out after 5s")
-		}
+func (d *Service) runningLocked() bool {
+	if d.cancel == nil {
+		return false
+	}
+	select {
+	case <-d.done:
+		return false
+	default:
+		return true
 	}
 }
 
 func (d *Service) IsRunning() bool {
+	return d.BoundPort() != 0
+}
+
+// BoundPort returns zero while stopped and the actual UDP port after bind,
+// including when an explicit :0 address requests an ephemeral port.
+func (d *Service) BoundPort() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.running
+	if !d.runningLocked() {
+		return 0
+	}
+	return d.server.udpServer.PacketConn.LocalAddr().(*net.UDPAddr).Port
 }
 
 func (d *Service) UpstreamStats() []ServerStat {

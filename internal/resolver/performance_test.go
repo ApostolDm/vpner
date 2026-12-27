@@ -34,3 +34,13 @@ func BenchmarkAnswerCache(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkExtractIPs(b *testing.B) {
+	msg := positiveA("host.example", 300)
+	msg.Answer = append(msg.Answer, positiveA("host.example", 300).Answer...)
+	for b.Loop() {
+		if got := extractIPs(msg); len(got) != 1 {
+			b.Fatalf("expected one unique address, got %v", got)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"crypto/tls"
 	"net/http"
 	"net/url"
@@ -36,8 +37,10 @@ type Upstream struct {
 	servers []*upstreamState
 	reqSem  chan struct{}
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	// Shared bootstrap lookups outlive individual dials, but never Close.
+	lifetime context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 func NewUpstream(cfg conf.UpstreamConfig) *Upstream {
@@ -47,8 +50,8 @@ func NewUpstream(cfg conf.UpstreamConfig) *Upstream {
 		config: cfg,
 		cache:  make(map[string]cachedEntry),
 		reqSem: make(chan struct{}, cfg.MaxConcurrentRequests),
-		stopCh: make(chan struct{}),
 	}
+	r.lifetime, r.cancel = context.WithCancel(context.Background())
 	r.initServers()
 
 	transport := &http.Transport{
@@ -77,11 +80,9 @@ func NewUpstream(cfg conf.UpstreamConfig) *Upstream {
 }
 
 func (r *Upstream) Close() {
-	close(r.stopCh)
+	r.cancel()
 	r.wg.Wait()
-	if tr, ok := r.httpClient.Transport.(*http.Transport); ok {
-		tr.CloseIdleConnections()
-	}
+	r.httpClient.CloseIdleConnections()
 }
 
 func (r *Upstream) initServers() {

@@ -32,12 +32,12 @@ func TestGuardedDNS(t *testing.T) {
 	s.cache.put(answer)
 	w := &recordingWriter{syncer: &syncer.recordingSyncer}
 	q := new(dns.Msg).SetQuestion("Protected.Example.", dns.TypeA)
-	s.handleDNSRequest(w, q)
+	s.handleDNSRequest(t.Context(), w, q)
 	if len(w.written) != 1 || w.written[0].Rcode != dns.RcodeServerFailure || len(w.written[0].Answer) != 0 {
 		t.Fatalf("unsafe reply with ipset down: %v", w.written)
 	}
 	q.SetQuestion("Protected.Example.", dns.TypeAAAA)
-	s.handleDNSRequest(w, q)
+	s.handleDNSRequest(t.Context(), w, q)
 	if len(w.written) != 2 || w.written[1].Rcode != dns.RcodeSuccess || len(w.written[1].Answer) != 0 || s.Stats().DoH != 0 {
 		t.Fatal("blocked AAAA must be answered locally")
 	}
@@ -138,7 +138,7 @@ func TestConcurrentDNSRequestsSharePrivateLookup(t *testing.T) {
 				&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "abcd"},
 			}
 			w := &recordingWriter{syncer: &recordingSyncer{}}
-			s.handleDNSRequest(w, q)
+			s.handleDNSRequest(t.Context(), w, q)
 			if len(w.written) != 1 {
 				t.Errorf("client %d: missing response", j)
 				return

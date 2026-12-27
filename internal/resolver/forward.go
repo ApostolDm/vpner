@@ -118,7 +118,7 @@ func (r *Upstream) queryServer(ctx context.Context, s *upstreamState, question *
 	start := time.Now()
 	resp, err := r.forwardToServer(ctx, s.server, query)
 	if err == nil && !validReply(question, resp) {
-		err = errors.New("mismatched DoH reply")
+		err = errors.New("invalid or truncated DoH reply")
 	}
 	if err == nil && r.config.FailoverOnly && resp.Rcode == dns.RcodeServerFailure {
 		err = errors.New("upstream SERVFAIL")
@@ -149,12 +149,19 @@ func (r *Upstream) Resolve(ctx context.Context, host string, ipv6 bool) ([]net.I
 			lastErr = err
 			continue
 		}
-		ips = append(ips, extractIPs(resp)...)
+		if resp.Rcode != dns.RcodeSuccess {
+			if resp.Rcode != dns.RcodeNameError {
+				lastErr = fmt.Errorf("DNS error: %s", formatRcode(resp))
+			}
+			continue
+		}
+		addrs, _ := addressAnswers(resp)
+		ips = append(ips, addrs...)
 	}
 	if len(ips) == 0 && lastErr != nil {
 		return nil, lastErr
 	}
-	return ips, nil
+	return dedupeIPs(ips), nil
 }
 
 func (s *upstreamState) healthy() bool {
@@ -229,17 +236,22 @@ func (r *Upstream) forwardToServer(ctx context.Context, serverURL string, query 
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("DoH HTTP %d", resp.StatusCode)
 	}
-	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); ct != "" &&
-		!strings.Contains(ct, "application/dns-message") {
-		return nil, fmt.Errorf("unexpected DoH content-type %q", ct)
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		mediaType, _, _ := strings.Cut(ct, ";")
+		if !strings.EqualFold(strings.TrimSpace(mediaType), "application/dns-message") {
+			return nil, fmt.Errorf("unexpected DoH content-type %q", ct)
+		}
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 65535))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(body) == 0 {
 		return nil, errors.New("empty DoH response")
+	}
+	if len(body) > dns.MaxMsgSize {
+		return nil, errors.New("oversized DoH response")
 	}
 
 	var msg dns.Msg

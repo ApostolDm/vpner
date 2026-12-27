@@ -19,7 +19,7 @@ func (r *Upstream) cleanupLoop() {
 		select {
 		case <-ticker.C:
 			r.cleanupCache()
-		case <-r.stopCh:
+		case <-r.lifetime.Done():
 			return
 		}
 	}

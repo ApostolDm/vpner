@@ -26,13 +26,16 @@ func (r *Upstream) dialContext(ctx context.Context, network, addr string) (net.C
 		return dialer.DialContext(ctx, network, addr)
 	}
 
-	ips, err := r.resolveHost(host)
+	ips, err := r.resolveHost(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 
 	var lastErr error
 	for _, ip := range r.sortIPsForDial(ips) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
 			return conn, nil
@@ -62,17 +65,20 @@ func (r *Upstream) sortIPsForDial(ips []net.IP) []net.IP {
 	return out
 }
 
-func (r *Upstream) resolveHost(host string) ([]net.IP, error) {
+func (r *Upstream) resolveHost(ctx context.Context, host string) ([]net.IP, error) {
 	if ips, ok := r.cachedFresh(host); ok {
 		return ips, nil
 	}
 
-	v, err, _ := r.sf.Do(host, func() (any, error) {
+	result := r.sf.DoChan(host, func() (any, error) {
 		if ips, ok := r.cachedFresh(host); ok {
 			return ips, nil
 		}
 		ips, ttl, err := r.resolveHostUncached(host)
 		if err != nil {
+			if r.lifetime.Err() != nil {
+				return nil, r.lifetime.Err()
+			}
 			if stale, ok := r.cachedStale(host); ok {
 				logx.Warnf("bootstrap resolve failed for %s, serving stale cache: %v", host, err)
 				return stale, nil
@@ -82,20 +88,26 @@ func (r *Upstream) resolveHost(host string) ([]net.IP, error) {
 		r.storeCache(host, ips, ttl)
 		return ips, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-r.lifetime.Done():
+		return nil, r.lifetime.Err()
+	case res := <-result:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]net.IP), nil
 	}
-	ips, ok := v.([]net.IP)
-	if !ok {
-		return nil, errors.New("invalid singleflight result")
-	}
-	return ips, nil
 }
 
 func (r *Upstream) resolveHostUncached(host string) ([]net.IP, time.Duration, error) {
 	var errs []string
 	for _, resolver := range r.config.Resolvers {
-		ips, ttl, err := r.queryBootstrap(resolver, host)
+		if err := r.lifetime.Err(); err != nil {
+			return nil, 0, err
+		}
+		ips, ttl, err := r.queryBootstrap(r.lifetime, resolver, host)
 		if err == nil {
 			return ips, ttl, nil
 		}
@@ -107,7 +119,7 @@ func (r *Upstream) resolveHostUncached(host string) ([]net.IP, time.Duration, er
 	return nil, 0, fmt.Errorf("bootstrap resolvers failed: %s", strings.Join(errs, "; "))
 }
 
-func (r *Upstream) queryBootstrap(resolver, host string) ([]net.IP, time.Duration, error) {
+func (r *Upstream) queryBootstrap(ctx context.Context, resolver, host string) ([]net.IP, time.Duration, error) {
 	resolver = normalizeResolverAddr(resolver)
 	if resolver == "" {
 		return nil, 0, errors.New("resolver is empty")
@@ -118,7 +130,7 @@ func (r *Upstream) queryBootstrap(resolver, host string) ([]net.IP, time.Duratio
 		err error
 	}
 	query := func(qtype uint16) answer {
-		ips, ttl, err := r.queryType(resolver, host, qtype)
+		ips, ttl, err := r.queryType(ctx, resolver, host, qtype)
 		return answer{ips, ttl, err}
 	}
 	ch := make(chan answer, 1)
@@ -135,23 +147,40 @@ func (r *Upstream) queryBootstrap(resolver, host string) ([]net.IP, time.Duratio
 	return dedupeIPs(append(a.ips, aaaa.ips...)), ttl, nil
 }
 
-func (r *Upstream) queryType(resolver, host string, qtype uint16) ([]net.IP, time.Duration, error) {
+func (r *Upstream) queryType(ctx context.Context, resolver, host string, qtype uint16) ([]net.IP, time.Duration, error) {
 	msg := new(dns.Msg).SetQuestion(dns.Fqdn(host), qtype)
-	resp, err := exchangeDNS(resolver, msg, secs(r.config.BootstrapTimeout), true)
+	resp, err := exchangeDNS(ctx, resolver, msg, secs(r.config.BootstrapTimeout), true)
 	if err != nil {
 		return nil, 0, err
 	}
-	if !validReply(msg, resp) || resp.Truncated {
+	if !validReply(msg, resp) {
 		return nil, 0, errors.New("invalid bootstrap DNS response")
 	}
 	if resp.Rcode != dns.RcodeSuccess {
 		return nil, 0, fmt.Errorf("dns error: %s", dns.RcodeToString[resp.Rcode])
 	}
 
+	ips, minTTL := addressAnswers(resp)
+	if len(ips) == 0 {
+		return nil, 0, errors.New("no records")
+	}
+	return ips, normalizeTTL(minTTL, r.config.CacheTTL), nil
+}
+
+// Bootstrap and route preloading issue explicit A/AAAA queries. Only the
+// requested address family in the answer section can satisfy such a query.
+func addressAnswers(resp *dns.Msg) ([]net.IP, uint32) {
+	qtype := resp.Question[0].Qtype
 	var ips []net.IP
 	var minTTL uint32
+	owners := relatedOwners(resp, false)
 	for _, ans := range resp.Answer {
+		if !owners.matches(ans) {
+			continue
+		}
 		switch rr := ans.(type) {
+		case *dns.CNAME:
+			minTTL = minTTL32(minTTL, rr.Hdr.Ttl)
 		case *dns.A:
 			if qtype == dns.TypeA {
 				ips = append(ips, rr.A)
@@ -164,20 +193,29 @@ func (r *Upstream) queryType(resolver, host string, qtype uint16) ([]net.IP, tim
 			}
 		}
 	}
-	if len(ips) == 0 {
-		return nil, 0, errors.New("no records")
-	}
-	return ips, normalizeTTL(minTTL, r.config.CacheTTL), nil
+	return ips, minTTL
 }
 
 // Retry truncated datagrams over TCP. Only bootstrap lookups also retry
 // transport errors, so a failed split-DNS server keeps its existing timeout.
-func exchangeDNS(resolver string, msg *dns.Msg, timeout time.Duration, retryOnError bool) (*dns.Msg, error) {
-	client := dns.Client{Net: "udp", Timeout: timeout}
-	resp, _, err := client.Exchange(msg, resolver)
-	if (err != nil && retryOnError) || (err == nil && resp != nil && resp.Truncated) {
-		client.Net = "tcp"
-		resp, _, err = client.Exchange(msg, resolver)
+func exchangeDNS(ctx context.Context, resolver string, msg *dns.Msg, timeout time.Duration, retryOnError bool) (*dns.Msg, error) {
+	exchange := func(network string) (*dns.Msg, error) {
+		client := dns.Client{Net: network, Timeout: timeout}
+		conn, err := client.DialContext(ctx, resolver)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		// ExchangeWithConnContext sets deadlines but a cancellation
+		// without a deadline must also interrupt a blocked socket read.
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		defer stop()
+		resp, _, err := client.ExchangeWithConnContext(ctx, msg, conn)
+		return resp, err
+	}
+	resp, err := exchange("udp")
+	if ctx.Err() == nil && ((err != nil && retryOnError) || (err == nil && resp != nil && resp.Truncated)) {
+		return exchange("tcp")
 	}
 	return resp, err
 }
@@ -186,7 +224,7 @@ func normalizeTTL(ttl uint32, fallbackSeconds int) time.Duration {
 	if ttl == 0 {
 		return secs(fallbackSeconds)
 	}
-	return max(30*time.Second, min(time.Duration(ttl)*time.Second, secs(fallbackSeconds)))
+	return min(secs(fallbackSeconds), max(30*time.Second, time.Duration(ttl)*time.Second))
 }
 
 func minTTL32(current, next uint32) uint32 {

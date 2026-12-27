@@ -48,8 +48,9 @@ func BenchmarkCachedDirect(b *testing.B) {
 	q := new(dns.Msg).SetQuestion("www.public.example.", dns.TypeA)
 	s.cache.put(positiveA(q.Question[0].Name, 300))
 	w := &benchWriter{addr: &net.UDPAddr{}}
+	ctx := b.Context()
 	for b.Loop() {
-		s.handleDNSRequest(w, q)
+		s.handleDNSRequest(ctx, w, q)
 	}
 	if w.count != b.N || s.Stats().CacheHits != int64(b.N) {
 		b.Fatal("unexpected response")

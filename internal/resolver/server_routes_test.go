@@ -98,7 +98,7 @@ func TestCacheHitProgramsRouteBeforeReply(t *testing.T) {
 	req.SetQuestion("blocked.example.com.", dns.TypeA)
 	w := &recordingWriter{syncer: syncer}
 
-	s.handleDNSRequest(w, req)
+	s.handleDNSRequest(t.Context(), w, req)
 
 	if len(w.written) != 1 {
 		t.Fatalf("expected one reply, got %d", len(w.written))
@@ -145,7 +145,7 @@ func TestCacheHitUsesCurrentRules(t *testing.T) {
 	}{{false, 0}, {true, 1}, {false, 1}} {
 		rules.active = step.active
 		w := &recordingWriter{syncer: syncer}
-		s.handleDNSRequest(w, req)
+		s.handleDNSRequest(t.Context(), w, req)
 		if len(w.written) != 1 || len(w.written[0].Answer) != 1 || rules.calls != i+1 {
 			t.Fatalf("step %d: expected one answer and one rule lookup", i)
 		}

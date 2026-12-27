@@ -24,11 +24,34 @@ func upstreamQuery(r *dns.Msg) *dns.Msg {
 }
 
 func validReply(q, m *dns.Msg) bool {
-	if m == nil || !m.Response || m.Opcode != q.Opcode || len(m.Question) != 1 {
+	if m == nil || !m.Response || m.Truncated || m.Opcode != q.Opcode || len(m.Question) != 1 {
 		return false
 	}
 	a, b := q.Question[0], m.Question[0]
-	return a.Qtype == b.Qtype && a.Qclass == b.Qclass && strings.EqualFold(a.Name, b.Name)
+	if a.Qtype != b.Qtype || a.Qclass != b.Qclass || !strings.EqualFold(a.Name, b.Name) {
+		return false
+	}
+	// The wire decoder also supports DNS UPDATE and accepts empty RDATA.
+	// Such records cannot be used as addresses or aliases in a query reply.
+	for _, section := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+		for _, rr := range section {
+			switch r := rr.(type) {
+			case *dns.A:
+				if r.A.To4() == nil {
+					return false
+				}
+			case *dns.AAAA:
+				if len(r.AAAA) != net.IPv6len {
+					return false
+				}
+			case *dns.CNAME:
+				if r.Target == "" {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func stripClientOptions(m *dns.Msg) {
@@ -123,6 +146,68 @@ func stripAAAA(msg *dns.Msg) {
 	}
 }
 
+type addressOwners struct {
+	question dns.Question
+	aliases  map[string]bool
+}
+
+func (owners addressOwners) matches(rr dns.RR) bool {
+	h := rr.Header()
+	if h.Class != owners.question.Qclass && owners.question.Qclass != dns.ClassANY {
+		return false
+	}
+	if owners.aliases == nil {
+		return strings.EqualFold(owners.question.Name, h.Name)
+	}
+	return owners.aliases[strings.ToLower(h.Name)]
+}
+
+// Follow aliases independently of record order and stop at cycles. Plain
+// address responses need neither a map nor a traversal queue.
+func relatedOwners(msg *dns.Msg, services bool) addressOwners {
+	owners := addressOwners{question: msg.Question[0]}
+	var targets map[string][]string
+	for _, rr := range msg.Answer {
+		var target string
+		switch r := rr.(type) {
+		case *dns.CNAME:
+			target = r.Target
+		case *dns.SVCB, *dns.HTTPS:
+			if services {
+				target = binding(rr).Target
+			}
+		}
+		if target == "" || target == "." {
+			continue
+		}
+		h := rr.Header()
+		if h.Class != owners.question.Qclass && owners.question.Qclass != dns.ClassANY {
+			continue
+		}
+		if targets == nil {
+			targets = make(map[string][]string)
+		}
+		name := strings.ToLower(h.Name)
+		targets[name] = append(targets[name], strings.ToLower(target))
+	}
+	if targets == nil {
+		return owners
+	}
+	name := strings.ToLower(owners.question.Name)
+	owners.aliases = map[string]bool{name: true}
+	queue := []string{name}
+	for len(queue) > 0 {
+		for _, target := range targets[queue[0]] {
+			if !owners.aliases[target] {
+				owners.aliases[target] = true
+				queue = append(queue, target)
+			}
+		}
+		queue = queue[1:]
+	}
+	return owners
+}
+
 // HTTPS/SVCB hints are usable connection addresses too. Only accept addresses
 // for the question and its alias/service targets, never unrelated glue as a
 // permission to bypass the tunnel.
@@ -130,39 +215,14 @@ func extractIPs(msg *dns.Msg) []net.IP {
 	if msg == nil || len(msg.Question) != 1 {
 		return nil
 	}
-	owners := map[string]bool{strings.ToLower(msg.Question[0].Name): true}
-	var targets map[string][]string
-	for _, rr := range msg.Answer {
-		var target string
-		if alias, ok := rr.(*dns.CNAME); ok {
-			target = alias.Target
-		} else if svc := binding(rr); svc != nil {
-			target = svc.Target
-		}
-		if target != "" && target != "." {
-			if targets == nil {
-				targets = make(map[string][]string)
-			}
-			owner := strings.ToLower(rr.Header().Name)
-			targets[owner] = append(targets[owner], strings.ToLower(target))
-		}
-	}
-	if targets != nil {
-		queue := []string{strings.ToLower(msg.Question[0].Name)}
-		for len(queue) > 0 {
-			for _, target := range targets[queue[0]] {
-				if !owners[target] {
-					owners[target] = true
-					queue = append(queue, target)
-				}
-			}
-			queue = queue[1:]
-		}
-	}
+	owners := relatedOwners(msg, true)
 	var ips []net.IP
+	if qtype := msg.Question[0].Qtype; qtype == dns.TypeA || qtype == dns.TypeAAAA {
+		ips = make([]net.IP, 0, len(msg.Answer))
+	}
 	for _, section := range [][]dns.RR{msg.Answer, msg.Extra} {
 		for _, rr := range section {
-			if !owners[strings.ToLower(rr.Header().Name)] {
+			if !owners.matches(rr) {
 				continue
 			}
 			switch r := rr.(type) {

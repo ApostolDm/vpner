@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -62,6 +64,7 @@ func TestNormalizeTTL(t *testing.T) {
 	}{
 		{0, 300, 300 * time.Second},
 		{5, 300, 30 * time.Second},
+		{5, 10, 10 * time.Second},
 		{120, 300, 120 * time.Second},
 		{9000, 300, 300 * time.Second},
 	}
@@ -109,4 +112,46 @@ func TestSortIPsForDialPrefersIPv4ByDefault(t *testing.T) {
 	if isIPv6(out[0]) {
 		t.Fatalf("expected an IPv4 address first, got %v", out[0])
 	}
+}
+
+func TestCancelSharedBootstrap(t *testing.T) {
+	conn := listenTestUDP(t)
+	defer conn.Close()
+	r := NewUpstream(conf.UpstreamConfig{Resolvers: []string{conn.LocalAddr().String()}, BootstrapTimeout: 10})
+	defer r.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// Keep the socket open without replying, then abandon just one dial.
+	result := make(chan error, 1)
+	go func() {
+		_, err := r.resolveHost(ctx, "dns.example")
+		result <- err
+	}()
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.ReadFrom(make([]byte, 512)); err != nil {
+		t.Fatal(err)
+	}
+	wait := func() {
+		t.Helper()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v, want cancellation", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("waiting for a canceled lookup")
+		}
+	}
+	cancel()
+	wait()
+
+	go func() {
+		_, err := r.resolveHost(t.Context(), "dns.example")
+		result <- err
+	}()
+	r.Close()
+	wait()
 }

@@ -84,7 +84,7 @@ func TestAnswerCacheHitMirrorsIdAndDecrementsTTL(t *testing.T) {
 
 	ci := new(dns.Msg)
 	ci.SetQuestion("EXAMPLE.COM.", dns.TypeA)
-	if c.get(cacheKey(ci), ci) == nil {
+	if cached := c.get(cacheKey(ci), ci); cached == nil || cached.Question[0] != ci.Question[0] {
 		t.Fatal("expected case-insensitive hit")
 	}
 
@@ -92,6 +92,54 @@ func TestAnswerCacheHitMirrorsIdAndDecrementsTTL(t *testing.T) {
 	aaaa.SetQuestion("example.com.", dns.TypeAAAA)
 	if c.get(cacheKey(aaaa), aaaa) != nil {
 		t.Fatal("different qtype must miss")
+	}
+}
+
+func TestAnswerCacheExpiresWholePacket(t *testing.T) {
+	m := positiveA("alias.example", 300)
+	m.Extra = positiveA("target.example", 5).Answer
+	m.SetEdns0(1232, false)
+	key := cacheKey(m)
+	c := newAnswerCache(1)
+	c.put(m)
+	if len(m.Question) != 1 || c.entries[key] == nil || c.entries[key].ttl != 5*time.Second {
+		t.Fatal("cache should preserve the caller's question and respect the shortest real TTL")
+	}
+	c.entries[key].storedAt = time.Now().Add(-6 * time.Second)
+	if got := c.get(key, m); got != nil {
+		t.Fatalf("cached a stale additional address: %v", got)
+	}
+	m.Extra[0].Header().Ttl = 0
+	c.put(m)
+	if c.get(key, m) != nil {
+		t.Fatal("cached an additional address with zero TTL")
+	}
+}
+
+func TestAnswerCacheNegativeAlias(t *testing.T) {
+	m := positiveA("alias.example", 300)
+	m.Answer = []dns.RR{&dns.CNAME{
+		Hdr:    dns.RR_Header{Name: "alias.example.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 7},
+		Target: "missing.example.",
+	}}
+	m.Ns = []dns.RR{soaAuthority("example", 900, 60)}
+	key := cacheKey(m)
+	for _, code := range []int{dns.RcodeNameError, dns.RcodeSuccess} {
+		m.Rcode = code
+		c := newAnswerCache(1)
+		c.store(key, m, true)
+		if c.get(key, m) != nil {
+			t.Fatal("cached a negative split DNS response with a CNAME")
+		}
+		c.put(m)
+		if e := c.entries[key]; e == nil || e.ttl != 7*time.Second {
+			t.Fatalf("negative answer ignored CNAME lifetime: %v", e)
+		}
+		c.entries[key].storedAt = time.Now().Add(-3 * time.Second)
+		got := c.get(key, m)
+		if got == nil || got.Ns[0].Header().Ttl > 57 {
+			t.Errorf("negative answer extended SOA minimum TTL: %v", got)
+		}
 	}
 }
 
@@ -149,6 +197,9 @@ func TestAnswerCacheNegativeWithSOA(t *testing.T) {
 	got := c.get(cacheKey(q), q)
 	if got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("NXDOMAIN with SOA should be cached, got %v", got)
+	}
+	if ttl := got.Ns[0].Header().Ttl; ttl > 60 {
+		t.Errorf("negative response's SOA TTL %d exceeds its minimum", ttl)
 	}
 
 	q2 := new(dns.Msg)
@@ -268,24 +319,45 @@ func listenTestUDP(t *testing.T) net.PacketConn {
 	return udp
 }
 
+// A port assigned by the UDP stack can already be in use by TCP.
+func listenTestDNS(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
+	for range 10 {
+		udp := listenTestUDP(t)
+		tcp, err := net.Listen("tcp4", udp.LocalAddr().String())
+		if err == nil {
+			return udp, tcp
+		}
+		udp.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no free loopback port shared by UDP and TCP")
+	return nil, nil
+}
+
 func serveTestDNS(t *testing.T, server *dns.Server) {
 	t.Helper()
-	go func() {
-		if err := server.ActivateAndServe(); err != nil {
+	ready, done := make(chan struct{}), make(chan error, 1)
+	server.NotifyStartedFunc = func() { close(ready) }
+	go func() { done <- server.ActivateAndServe() }()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("DNS fixture exited during startup: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = server.Shutdown()
+		if err := <-done; err != nil {
 			t.Error(err)
 		}
-	}()
-	t.Cleanup(func() { _ = server.Shutdown() })
+	})
 }
 
 func TestBootstrapRetriesOnlyTruncatedResponse(t *testing.T) {
-	udp := listenTestUDP(t)
+	udp, tcp := listenTestDNS(t)
 	addr := udp.LocalAddr().String()
-	tcp, err := net.Listen("tcp4", addr)
-	if err != nil {
-		udp.Close()
-		t.Fatal(err)
-	}
 	var datagrams, retries atomic.Int32
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		reply := new(dns.Msg).SetReply(q)
@@ -304,9 +376,35 @@ func TestBootstrapRetriesOnlyTruncatedResponse(t *testing.T) {
 	serveTestDNS(t, &dns.Server{Listener: tcp, Handler: handler})
 	r := &Upstream{}
 	r.config.BootstrapTimeout, r.config.CacheTTL = 2, 300
-	ips, ttl, err := r.queryBootstrap(addr, "dns.example")
+	ips, ttl, err := r.queryBootstrap(t.Context(), addr, "dns.example")
 	if err != nil || len(ips) != 1 || ips[0].String() != "1.2.3.4" || ttl != 90*time.Second || datagrams.Load() != 2 || retries.Load() != 1 {
 		t.Fatalf("ips=%v ttl=%v udp=%d tcp=%d err=%v", ips, ttl, datagrams.Load(), retries.Load(), err)
+	}
+}
+
+func TestCustomDNSRejectsTruncatedTCPReply(t *testing.T) {
+	udp, tcp := listenTestDNS(t)
+	addr := udp.LocalAddr().String()
+	var retried atomic.Bool
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if w.RemoteAddr().Network() == "tcp" {
+			retried.Store(true)
+		}
+		m := new(dns.Msg).SetReply(q)
+		m.Truncated = true
+		m.Answer = positiveA(q.Question[0].Name, 100).Answer
+		if err := w.WriteMsg(m); err != nil {
+			t.Error(err)
+		}
+	})
+	serveTestDNS(t, &dns.Server{PacketConn: udp, Handler: handler})
+	serveTestDNS(t, &dns.Server{Listener: tcp, Handler: handler})
+	req := new(dns.Msg).SetQuestion("custom.example.", dns.TypeA)
+	if resp, err := newTestServer(nil).lookup(t.Context(), req, addr); err == nil {
+		t.Fatalf("accepted partial private DNS response after TCP retry: %v", resp)
+	}
+	if !retried.Load() {
+		t.Fatal("missing TCP retry")
 	}
 }
 
@@ -335,12 +433,44 @@ func TestCustomDNSReusesOnlySameResolver(t *testing.T) {
 		if i%2 == 1 {
 			resolver, want = second, "192.0.2.2"
 		}
-		resp, err := s.lookup(req, resolver)
+		resp, err := s.lookup(t.Context(), req, resolver)
 		if err != nil || len(resp.Answer) != 1 || resp.Answer[0].(*dns.A).A.String() != want {
 			t.Fatalf("incorrect response from %s: %v %v", resolver, resp, err)
 		}
 	}
 	if n1.Load() != 1 || n2.Load() != 1 || s.Stats().CacheHits != 18 {
 		t.Fatalf("private upstream counts: %d, %d, stats %+v", n1.Load(), n2.Load(), s.Stats())
+	}
+}
+
+func TestBootstrapFollowsOnlyMatchingAliases(t *testing.T) {
+	udp := listenTestUDP(t)
+	addr := udp.LocalAddr().String()
+	var records []dns.RR
+	for _, text := range []string{
+		"unrelated.example. 1 IN A 192.0.2.9",
+		"target.example. 300 IN A 192.0.2.1",
+		"dns.example. 7 CH CNAME unrelated.example.",
+		"alias.example. 120 IN CNAME TARGET.example.",
+		"dns.example. 60 IN CNAME alias.example.",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, rr)
+	}
+	serveTestDNS(t, &dns.Server{PacketConn: udp, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		reply := new(dns.Msg).SetReply(q)
+		reply.Answer = records
+		if err := w.WriteMsg(reply); err != nil {
+			t.Error(err)
+		}
+	})})
+	up := &Upstream{}
+	up.config.BootstrapTimeout, up.config.CacheTTL = 2, 300
+	ips, ttl, err := up.queryType(t.Context(), addr, "dns.example", dns.TypeA)
+	if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" || ttl != time.Minute {
+		t.Fatalf("ips=%v ttl=%v err=%v", ips, ttl, err)
 	}
 }

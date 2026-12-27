@@ -87,31 +87,25 @@ func (c *answerCache) get(key string, req *dns.Msg) *dns.Msg {
 		c.mu.Unlock()
 		return nil
 	}
+	resp.Id = req.Id
+	resp.Question = req.Question
+	clampNegativeSOA(resp)
 	if elapsed >= time.Second {
 		decrementTTL(resp, uint32(elapsed/time.Second))
 	}
-	resp.Id = req.Id
-	resp.Question = req.Question
 	return resp
 }
 
 func (c *answerCache) store(key string, resp *dns.Msg, custom bool) {
-	if resp.Truncated {
-		return
-	}
-	ttl := cacheableTTL(resp)
-	if custom {
-		// Split DNS may change when a tunnel reconnects. Only cache
-		// positive replies briefly, never a private zone's negative answer.
-		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
-			return
-		}
-		ttl = min(ttl, 30)
-	}
+	ttl := cacheableTTL(resp, custom)
 	if ttl == 0 {
 		return
 	}
-	wire, err := resp.Pack()
+	// Each hit restores the client's original question (including casing).
+	// Omit the upstream copy so we don't store or unpack it on every hit.
+	packet := *resp
+	packet.Question = nil
+	wire, err := packet.Pack()
 	if err != nil {
 		return
 	}
@@ -145,36 +139,76 @@ func (c *answerCache) removeLocked(key string) {
 	delete(c.entries, key)
 }
 
-func cacheableTTL(m *dns.Msg) uint32 {
-	if m.Rcode == dns.RcodeSuccess && len(m.Answer) > 0 {
-		ttl := uint32(answerCacheTTLCap)
-		for _, rr := range m.Answer {
-			ttl = min(ttl, rr.Header().Ttl)
-		}
-		return ttl
+func cacheableTTL(m *dns.Msg, custom bool) uint32 {
+	if m.Truncated || len(m.Question) != 1 || (m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError) {
+		return 0
 	}
-	if m.Rcode == dns.RcodeNameError || m.Rcode == dns.RcodeSuccess {
-		for _, rr := range m.Ns {
-			if soa, ok := rr.(*dns.SOA); ok {
-				return min(soa.Hdr.Ttl, soa.Minttl, answerCacheNegTTLCap)
-			}
+	// We replay the packet as a whole. A stale additional address can
+	// otherwise keep being installed as a route long after its own TTL.
+	ttl := uint32(answerCacheTTLCap)
+	for _, rr := range m.Answer {
+		ttl = min(ttl, rr.Header().Ttl)
+	}
+	var soa *dns.SOA
+	for _, rr := range m.Ns {
+		ttl = min(ttl, rr.Header().Ttl)
+		if record, ok := rr.(*dns.SOA); ok {
+			soa = record
 		}
 	}
-	return 0
+	for _, rr := range m.Extra {
+		if h := rr.Header(); h.Rrtype != dns.TypeOPT {
+			ttl = min(ttl, h.Ttl)
+		}
+	}
+	// A CNAME chain may still terminate in NXDOMAIN or NODATA.
+	if !hasPositiveAnswer(m) {
+		if custom || soa == nil {
+			return 0
+		}
+		return min(ttl, soa.Minttl, answerCacheNegTTLCap)
+	}
+	if custom {
+		// Split DNS may change when a tunnel reconnects.
+		return min(ttl, 30)
+	}
+	return ttl
+}
+
+func hasPositiveAnswer(m *dns.Msg) bool {
+	if m.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	qtype := m.Question[0].Qtype
+	for _, rr := range m.Answer {
+		if qtype == dns.TypeANY || rr.Header().Rrtype == qtype {
+			return true
+		}
+	}
+	return false
+}
+
+func clampNegativeSOA(m *dns.Msg) {
+	// Apply the negative lifetime even on the first reply and sub-second
+	// cache hits, before subtracting any elapsed time.
+	if len(m.Ns) == 0 || hasPositiveAnswer(m) {
+		return
+	}
+	for _, rr := range m.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			soa.Hdr.Ttl = min(soa.Hdr.Ttl, soa.Minttl)
+		}
+	}
 }
 
 func decrementTTL(m *dns.Msg, by uint32) {
+	// cacheableTTL expires the whole packet before any real RR can
+	// reach zero. The OPT TTL word is flags, not a lifetime.
 	for _, section := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
 		for _, rr := range section {
 			h := rr.Header()
-
-			if h.Rrtype == dns.TypeOPT {
-				continue
-			}
-			if h.Ttl > by {
-				h.Ttl -= by
-			} else {
-				h.Ttl = 1
+			if h.Rrtype != dns.TypeOPT {
+				h.Ttl -= min(by, h.Ttl)
 			}
 		}
 	}
