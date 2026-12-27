@@ -44,8 +44,27 @@ done
 export COPYFILE_DISABLE=1
 # Router MIPS CPUs and UPX loaders cannot assume hardware floating point.
 export GOMIPS=${GOMIPS:-softfloat}
-rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
+STAGE_DIR=$(mktemp -d "$BUILD_DIR/.vpner.XXXXXXXX")
+trap 'rm -r "$STAGE_DIR"' EXIT
+
+# mv treats a directory (including a link to one) as a container, which
+# would silently leave a different file than the advertised build output.
+publish_file() {
+  if [[ -d $2 ]]; then
+    echo "Build output is a directory: $2" >&2
+    return 1
+  fi
+  mv -f "$1" "$2"
+}
+
+publish_commands() {
+  local bin=$1 suffix=$2
+  cp "$bin" "$STAGE_DIR/daemon"
+  ln -s "$PKG_NAME$suffix" "$STAGE_DIR/hook"
+  publish_file "$STAGE_DIR/daemon" "$ROOT_DIR/$PKG_NAME$suffix"
+  publish_file "$STAGE_DIR/hook" "$ROOT_DIR/vpnerhookcli$suffix"
+}
 
 render_postinst() {
   cat <<'POSTINST'
@@ -209,7 +228,7 @@ apply_placeholders() {
 package_tree() {
   local pkgarch=$1 variant=$2 goarch=$3 suffix="" universal=""
   [[ $variant == plain ]] || suffix="-$variant"
-  local work="$BUILD_DIR/$pkgarch$suffix" bins="$BUILD_DIR/bin/$variant"
+  local work="$STAGE_DIR/package" bins="$STAGE_DIR/bin/$variant"
   local data_dir="$work/opkg/data" control_dir="$work/opkg/CONTROL"
   local pkg_file="$BUILD_DIR/${PKG_NAME}${suffix}_${PKG_VERSION}_${pkgarch}.ipk"
   local conf_dir="$data_dir$INSTALL_PREFIX/etc/vpner"
@@ -258,9 +277,11 @@ CONTROL
     "$TAR_BIN" --format="$TAR_FORMAT" -czf control.tar.gz -C "$control_dir" . && \
     "$TAR_BIN" --format="$TAR_FORMAT" -czf data.tar.gz -C "$data_dir" . && \
     printf '2.0\n' > debian-binary && \
-    "$TAR_BIN" --format="$TAR_FORMAT" -czf "$pkg_file" control.tar.gz data.tar.gz debian-binary && \
-    rm -f control.tar.gz data.tar.gz debian-binary )
+    "$TAR_BIN" --format="$TAR_FORMAT" -czf "$work/package.ipk" control.tar.gz data.tar.gz debian-binary )
 
+  # Publish only a complete archive, preserving the previous release on error.
+  publish_file "$work/package.ipk" "$pkg_file"
+  rm -r "$work"
   log "Package ready: $pkg_file"
 }
 
@@ -271,11 +292,11 @@ build_binary() {
     base=cli
     tags+=,withcli
   fi
-  local src="$BUILD_DIR/bin/$base/vpnerd-$goarch"
-  local bin="$BUILD_DIR/bin/$variant/vpnerd-$goarch"
+  local src="$STAGE_DIR/bin/$base/vpnerd-$goarch"
+  local bin="$STAGE_DIR/bin/$variant/vpnerd-$goarch"
   if [[ ! -f $src ]]; then
     log "Building $PKG_NAME for $GOOS/$goarch ($base)"
-    mkdir -p "$BUILD_DIR/bin/$base"
+    mkdir -p "$STAGE_DIR/bin/$base"
     (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$goarch" \
       go build -trimpath -tags "$tags" \
         -ldflags="-s -w -X github.com/ApostolDmitry/vpner/internal/buildinfo.Version=$PKG_VERSION" \
@@ -283,7 +304,7 @@ build_binary() {
   fi
   if [[ ! -f $bin ]]; then
     log "Compressing $goarch ($variant)"
-    mkdir -p "$BUILD_DIR/bin/$variant"
+    mkdir -p "$STAGE_DIR/bin/$variant"
     upx "${upx_flags[@]}" -o "$bin" "$src" >/dev/null
     upx -t "$bin" >/dev/null
   fi
@@ -301,12 +322,10 @@ for spec in $ARCH_LIST; do
   done
 
   # Preserve the standalone daemon and hook outputs for existing build users.
-  bin="$BUILD_DIR/bin/${variants[0]}/vpnerd-$goarch"
-  cp "$bin" "$ROOT_DIR/$PKG_NAME-$goarch"
-  ln -sf "$PKG_NAME-$goarch" "$ROOT_DIR/vpnerhookcli-$goarch"
+  bin="$STAGE_DIR/bin/${variants[0]}/vpnerd-$goarch"
+  publish_commands "$bin" "-$goarch"
   if [[ -z $DEFAULT_BIN_OUT ]]; then
-    cp "$bin" "$ROOT_DIR/$PKG_NAME"
-    ln -sf "$PKG_NAME" "$ROOT_DIR/vpnerhookcli"
+    publish_commands "$bin" ""
     DEFAULT_BIN_OUT=1
   fi
 done

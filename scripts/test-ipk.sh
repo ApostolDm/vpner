@@ -13,6 +13,10 @@ esac
 run() {
   if [[ -n $runner ]]; then "$runner" "$@"; else "$@"; fi
 }
+check_script() {
+  [[ -f $1 && -x $1 ]] || { echo "Missing or non-executable script: $1" >&2; exit 1; }
+  sh -n "$1"
+}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -28,6 +32,13 @@ for variant in plain cli upx cli-upx; do
   grep -Fxq "Package: vpnerd" "$dest/control"
   grep -Fxq "Version: $version" "$dest/control"
   grep -Fxq "Architecture: $arch" "$dest/control"
+  for script in postinst prerm postrm; do
+    check_script "$dest/$script"
+  done
+  check_script "$dest/opt/etc/init.d/${INIT_NAME:-S95vpnerd}"
+  for hook in netfilter.d ifstatechanged.d ifipchanged.d ifip6changed.d; do
+    check_script "$dest/opt/etc/ndm/$hook/${HOOK_SCRIPT_NAME:-50-vpner}"
+  done
   root="$dest/opt/etc/vpner"
   cli="$dest/opt/bin/vpnerctl"
   test "$(cat "$root/ipk-variant")" = "$variant"
