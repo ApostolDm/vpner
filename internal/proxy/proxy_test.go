@@ -241,10 +241,10 @@ func TestXrayOutboundFormats(t *testing.T) {
 				if _, err := exec.LookPath("xray"); err != nil {
 					t.Skip("xray is unavailable")
 				}
-				if err := mgr.checkXrayBinary(); err != nil {
+				if err := mgr.checkXrayBinary(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := mgr.checkedConfig(link, 1080, ""); err != nil {
+				if _, err := mgr.checkedConfig(link, &chainMeta{InboundPort: 1080}, ""); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -299,12 +299,26 @@ func decodeConfig(t *testing.T, data []byte) testConfig {
 
 func TestRejectInvalidChainPaths(t *testing.T) {
 	s := store{dir: t.TempDir()}
-	for _, name := range []string{"", ".", "..", "../xray1", "/xray2", "xray3/sub"} {
+	for _, name := range []string{"", ".", "..", "../xray1", "/xray2", "xray3/sub", "xray1.meta"} {
 		if s.exists(name) || s.remove(name) == nil {
 			t.Fatalf("accepted chain name %q", name)
 		}
+		if s.writeMeta(name, &chainMeta{}) != os.ErrInvalid || s.writeConfig(name, []byte("{}")) != os.ErrInvalid {
+			t.Fatalf("accepted write for invalid name %q", name)
+		}
 		if _, err := s.readMeta(name); err != os.ErrInvalid {
 			t.Fatalf("unexpected metadata error %v", err)
+		}
+	}
+}
+
+func TestShadowsocksTrailingSlash(t *testing.T) {
+	t.Parallel()
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		credentials := enc.EncodeToString([]byte("aes-256-gcm:pw?~"))
+		l, err := ParseLink("ss://" + credentials + "@[2001:db8::1]:8388/?type=ws")
+		if err != nil || l.Port != 8388 || l.Address != "2001:db8::1" || l.Network != "ws" || l.Password != "pw?~" {
+			t.Fatalf("unexpected result: %+v, %v", l, err)
 		}
 	}
 }

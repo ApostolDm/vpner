@@ -31,16 +31,11 @@ func buildOutbound(l *Link) jobj {
 }
 
 func hysteria2Outbound(l *Link) jobj {
-	tls := jobj{"alpn": firstNonEmptyList(splitCSV(l.ALPN), []string{"h3"})}
 	// Hysteria's HTTP/3 authentication uses the synthetic host "hysteria".
 	// Set the TLS name explicitly so an empty SNI cannot select that host.
-	put(tls, "serverName", firstNonEmpty(l.SNI, l.Address))
-	put(tls, "fingerprint", l.Fingerprint)
-	put(tls, "echConfigList", l.ECH)
-	put(tls, "verifyPeerCertByName", l.VerifyPeerCertByName)
-	put(tls, "pinnedPeerCertSha256", l.PinnedPeerCertSha256)
-	if l.AllowInsecure {
-		tls["allowInsecure"] = true
+	tls := tlsSettings(l, firstNonEmpty(l.SNI, l.Address))
+	if tls["alpn"] == nil {
+		tls["alpn"] = []string{"h3"}
 	}
 	stream := jobj{
 		"network":  "hysteria",
@@ -97,11 +92,15 @@ func mkcpMasks(l *Link) []jobj {
 }
 
 func withUDPMasks(base map[string]any, masks []jobj) jobj {
+	if len(base) == 0 && len(masks) == 0 {
+		return nil
+	}
 	out := make(jobj, len(base)+1)
 	for k, v := range base {
 		out[k] = v
 	}
 	udp, _ := out["udp"].([]any)
+	udp = udp[:len(udp):len(udp)] // never append into the Link's backing array
 	present := make(map[string]bool, len(udp))
 	for _, m := range udp {
 		if mm, ok := m.(map[string]any); ok {
@@ -119,13 +118,6 @@ func withUDPMasks(base map[string]any, masks []jobj) jobj {
 		out["udp"] = udp
 	}
 	return nilIfEmpty(out)
-}
-
-func firstNonEmptyList(values, fallback []string) []string {
-	if len(values) > 0 {
-		return values
-	}
-	return fallback
 }
 
 func buildStream(l *Link) jobj {
@@ -155,7 +147,8 @@ func buildStream(l *Link) jobj {
 }
 
 func canonicalNetwork(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	network := strings.ToLower(strings.TrimSpace(raw))
+	switch network {
 	case "", "tcp", "raw":
 		return "tcp"
 	case "ws", "websocket":
@@ -164,29 +157,32 @@ func canonicalNetwork(raw string) string {
 		return "kcp"
 	case "xhttp", "splithttp":
 		return "xhttp"
-	case "grpc", "httpupgrade":
-		return strings.ToLower(strings.TrimSpace(raw))
 	default:
-		return strings.ToLower(strings.TrimSpace(raw))
+		return network
 	}
+}
+
+func tlsSettings(l *Link, sni string) jobj {
+	s := jobj{}
+	put(s, "serverName", sni)
+	put(s, "fingerprint", l.Fingerprint)
+	if alpn := splitCSV(l.ALPN); len(alpn) > 0 {
+		s["alpn"] = alpn
+	}
+	if l.AllowInsecure {
+		s["allowInsecure"] = true
+	}
+	put(s, "echConfigList", l.ECH)
+	put(s, "verifyPeerCertByName", l.VerifyPeerCertByName)
+	put(s, "pinnedPeerCertSha256", l.PinnedPeerCertSha256)
+	return s
 }
 
 func addSecurity(stream jobj, l *Link, sni string) {
 	switch strings.ToLower(l.Security) {
 	case "tls":
 		stream["security"] = "tls"
-		s := jobj{}
-		put(s, "serverName", sni)
-		put(s, "fingerprint", l.Fingerprint)
-		if alpn := splitCSV(l.ALPN); len(alpn) > 0 {
-			s["alpn"] = alpn
-		}
-		if l.AllowInsecure {
-			s["allowInsecure"] = true
-		}
-		put(s, "echConfigList", l.ECH)
-		put(s, "verifyPeerCertByName", l.VerifyPeerCertByName)
-		put(s, "pinnedPeerCertSha256", l.PinnedPeerCertSha256)
+		s := tlsSettings(l, sni)
 		if len(s) > 0 {
 			stream["tlsSettings"] = s
 		}
@@ -334,7 +330,7 @@ func splitCSV(raw string) []string {
 		return nil
 	}
 	var out []string
-	for _, item := range strings.Split(raw, ",") {
+	for item := range strings.SplitSeq(raw, ",") {
 		if item = strings.TrimSpace(item); item != "" {
 			out = append(out, item)
 		}

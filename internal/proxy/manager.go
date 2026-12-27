@@ -6,6 +6,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -57,75 +58,71 @@ func newManager(dir string, tproxyEnabled bool) (*Manager, error) {
 func (x *Manager) Create(link string, autoRun bool) (string, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-
-	if err := x.checkXrayBinary(); err != nil {
-		return "", err
-	}
-	parsed, err := ParseLink(link)
-	if err != nil {
-		return "", err
-	}
-	port, err := x.findFreePort()
-	if err != nil {
-		return "", err
-	}
-	data, err := x.checkedConfig(parsed, port, "")
-	if err != nil {
-		return "", err
-	}
-	name := x.uniqueName()
-	if err := x.write(name, link, parsed, port, autoRun, "", data); err != nil {
-		return "", err
-	}
-	return name, nil
+	return x.save("", link, &chainMeta{AutoRun: autoRun})
 }
 
 func (x *Manager) Update(name, link string) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 
-	if err := x.checkXrayBinary(); err != nil {
-		return err
-	}
 	meta, err := x.store.readMeta(name)
 	if err != nil {
 		return notFound(name, err)
 	}
-	parsed, err := ParseLink(link)
-	if err != nil {
-		return err
-	}
-
-	port := meta.InboundPort
-	if port == 0 {
-		if port, err = x.findFreePort(); err != nil {
-			return err
-		}
-	}
-	data, err := x.checkedConfig(parsed, port, name)
-	if err != nil {
-		return err
-	}
-	return x.write(name, link, parsed, port, meta.AutoRun, meta.XUDPBaseKey, data)
+	_, err = x.save(name, link, meta)
+	return err
 }
 
-func (x *Manager) checkedConfig(link *Link, port int, exclude string) ([]byte, error) {
-	outbound := buildOutbound(link)
-	if dup, err := x.isDuplicate(outbound, exclude); err != nil {
-		return nil, err
-	} else if dup {
-		return nil, fmt.Errorf("duplicate configuration exists")
+func (x *Manager) save(name, raw string, meta *chainMeta) (string, error) {
+	link, err := ParseLink(raw)
+	if err != nil {
+		return "", err
 	}
-	data, err := x.renderConfig(port, outbound)
+	if err := x.checkXrayBinary(context.Background()); err != nil {
+		return "", err
+	}
+	data, err := x.checkedConfig(link, meta, name)
+	if err != nil {
+		return "", err
+	}
+	if name == "" {
+		name = x.uniqueName()
+	}
+	meta.Link = raw
+	meta.Protocol = string(link.Protocol)
+	meta.Address = link.Address
+	meta.Port = link.Port
+	if !validXUDPBaseKey(meta.XUDPBaseKey) {
+		meta.XUDPBaseKey = newXUDPBaseKey()
+	}
+	if err := x.store.writeProfile(name, meta, data); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+func (x *Manager) checkedConfig(link *Link, meta *chainMeta, exclude string) ([]byte, error) {
+	outbound := buildOutbound(link)
+	used, err := x.scanProfiles(link, outbound, exclude)
 	if err != nil {
 		return nil, err
 	}
-	return data, validateConfig(data)
+	if meta.InboundPort == 0 {
+		meta.InboundPort, err = findFreePort(used)
+		if err != nil {
+			return nil, err
+		}
+	}
+	data, err := x.renderConfig(meta.InboundPort, outbound)
+	if err != nil {
+		return nil, err
+	}
+	return data, validateConfig(context.Background(), data)
 }
 
 // Xray accepts JSON on stdin. Keep validation copies of credentials off disk.
-func validateConfig(data []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+func validateConfig(ctx context.Context, data []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "xray", "run", "-test", "-config", "stdin:")
 	cmd.Stdin = bytes.NewReader(data)
@@ -161,32 +158,13 @@ func (x *Manager) SetAutoRun(name string, autoRun bool) error {
 	return x.store.writeMeta(name, meta)
 }
 
-func (x *Manager) write(name, link string, l *Link, port int, autoRun bool, xudpKey string, configJSON []byte) error {
-	if xudpKey == "" {
-		xudpKey = newXUDPBaseKey()
-	}
-	meta := &chainMeta{
-		Link:        link,
-		Protocol:    string(l.Protocol),
-		Address:     l.Address,
-		Port:        l.Port,
-		InboundPort: port,
-		AutoRun:     autoRun,
-		XUDPBaseKey: xudpKey,
-	}
-	if err := x.store.writeMeta(name, meta); err != nil {
-		return fmt.Errorf("failed to write metadata: %w", err)
-	}
-	if err := x.store.writeConfig(name, configJSON); err != nil {
-		_ = x.store.remove(name)
-		return fmt.Errorf("failed to write config: %w", err)
-	}
-	return nil
-}
-
-func (x *Manager) Start(ctx context.Context, name string) error {
+// Start calls launched once after the process has started and waits for exit.
+func (x *Manager) Start(ctx context.Context, name string, launched func()) error {
 	x.mu.Lock()
-	err := x.checkXrayBinary()
+	err := ctx.Err()
+	if err == nil {
+		err = x.checkXrayBinary(ctx)
+	}
 	x.mu.Unlock()
 	if err != nil {
 		return err
@@ -205,7 +183,11 @@ func (x *Manager) Start(ctx context.Context, name string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to start xray: %w", err)
 	}
+	launched()
 	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		logx.Errorf("[%s] exited with error: %v", prefix, err)
 		return err
 	}
@@ -248,7 +230,7 @@ func (x *Manager) prepareConfig(name string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	if err := x.store.writeConfig(name, data); err != nil {
+	if err := x.store.ensureConfig(name, data); err != nil {
 		return "", "", err
 	}
 	return x.store.configPath(name), meta.XUDPBaseKey, nil
@@ -334,9 +316,11 @@ func (x *Manager) Test(name string) (string, error) {
 
 	if _, statErr := os.Stat(configPath); statErr != nil {
 		b.WriteString("  config:  MISSING\n")
+	} else if binary, _, err := xrayExecutable(); err != nil {
+		fmt.Fprintf(&b, "  config:  could not validate (%v)\n", err)
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		out, terr := exec.CommandContext(ctx, "xray", "run", "-test", "-config", configPath).CombinedOutput()
+		out, terr := exec.CommandContext(ctx, binary, "run", "-test", "-config", configPath).CombinedOutput()
 		cancel()
 		if terr == nil {
 			b.WriteString("  config:  OK\n")
@@ -370,7 +354,7 @@ func (x *Manager) Test(name string) (string, error) {
 }
 
 func (x *Manager) IsChain(name string) bool {
-	if len(name) < 4 || name[:4] != "xray" {
+	if !strings.HasPrefix(name, "xray") {
 		return false
 	}
 	x.mu.RLock()
@@ -379,34 +363,60 @@ func (x *Manager) IsChain(name string) bool {
 }
 
 func (x *Manager) uniqueName() string {
+next:
 	for i := 1; ; i++ {
 		name := fmt.Sprintf("xray%d", i)
-		if !x.store.exists(name) {
-			return name
+		// Incomplete migrations and manual configs have no metadata file.
+		for _, path := range []string{x.store.metaPath(name), x.store.configPath(name), x.store.legacyPath(name)} {
+			if _, err := os.Lstat(path); err == nil {
+				continue next
+			}
 		}
+		return name
 	}
 }
 
-func (x *Manager) isDuplicate(outbound jobj, exclude string) (bool, error) {
-	fp := fingerprint(outbound)
+// scanProfiles checks duplicates and gathers reserved ports in a single
+// pass. Only rebuild a stored link when it can represent the same endpoint.
+func (x *Manager) scanProfiles(link *Link, outbound jobj, exclude string) (map[int]bool, error) {
 	names, err := x.store.chains()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	for _, n := range names {
-		if n == exclude {
+	used := make(map[int]bool, len(names))
+	var fp string
+	for _, name := range names {
+		if name == exclude {
 			continue
 		}
-		if fingerprint(x.currentOutbound(n)) == fp {
-			return true, nil
+		meta, err := x.store.readMeta(name)
+		if err == nil {
+			used[meta.InboundPort] = true
+		}
+		current := x.currentOutbound(name, meta, link)
+		if current == nil {
+			continue
+		}
+		if fp == "" {
+			fp = fingerprint(outbound)
+		}
+		if fingerprint(current) == fp {
+			return nil, errDuplicate
 		}
 	}
-	return false, nil
+	return used, nil
 }
 
-func (x *Manager) currentOutbound(name string) jobj {
-	if meta, err := x.store.readMeta(name); err == nil && meta.Link != "" {
+var errDuplicate = errors.New("duplicate configuration exists")
+
+func (x *Manager) currentOutbound(name string, meta *chainMeta, candidate *Link) jobj {
+	if meta != nil && meta.Link != "" {
 		if parsed, err := ParseLink(meta.Link); err == nil {
+			// Start rebuilds the config from Link, even if the cached address
+			// and port no longer match it after a manual edit.
+			if parsed.Address != candidate.Address || parsed.Port != candidate.Port {
+				return nil
+			}
 			return buildOutbound(parsed)
 		}
 	}
@@ -417,8 +427,7 @@ func (x *Manager) currentOutbound(name string) jobj {
 	return outbounds[0]
 }
 
-func (x *Manager) findFreePort() (int, error) {
-	used := x.usedPorts()
+func findFreePort(used map[int]bool) (int, error) {
 	span := maxInboundPort - minInboundPort
 	for i := 0; i < 1000; i++ {
 		port := minInboundPort + rand.Intn(span)
@@ -432,45 +441,39 @@ func (x *Manager) findFreePort() (int, error) {
 	return 0, fmt.Errorf("no free port found")
 }
 
-func (x *Manager) usedPorts() map[int]bool {
-	used := make(map[int]bool)
-	names, err := x.store.chains()
-	if err != nil {
-		return used
-	}
-	for _, n := range names {
-		if m, err := x.store.readMeta(n); err == nil && m.InboundPort > 0 {
-			used[m.InboundPort] = true
-		}
-	}
-	return used
-}
-
 func fingerprint(ob jobj) string {
 	data, _ := json.Marshal(ob)
 	return string(data)
 }
 
-func (x *Manager) checkXrayBinary() error {
+func xrayExecutable() (string, os.FileInfo, error) {
 	path, err := exec.LookPath("xray")
 	if err != nil {
-		return fmt.Errorf("xray binary not found in PATH: %w", err)
+		return "", nil, fmt.Errorf("xray binary not found in PATH: %w", err)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("xray binary %s: %w", path, err)
+		return "", nil, fmt.Errorf("xray binary %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("xray binary %s is not a regular file", path)
+		return "", nil, fmt.Errorf("xray binary %s is not a regular file", path)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("xray binary %s is group/world-writable (%#o); refusing to run", path, info.Mode().Perm())
+		return "", nil, fmt.Errorf("xray binary %s is group/world-writable (%#o); refusing to run", path, info.Mode().Perm())
+	}
+	return path, info, nil
+}
+
+func (x *Manager) checkXrayBinary(ctx context.Context) error {
+	_, info, err := xrayExecutable()
+	if err != nil {
+		return err
 	}
 	// Probe the installed parser once per executable. Entware may backport
 	// config changes, so testing a local example is safer than version checks.
 	if x.xrayBinary == nil || !os.SameFile(x.xrayBinary, info) || !x.xrayBinary.ModTime().Equal(info.ModTime()) {
 		const probe = `{"outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}]}`
-		err := validateConfig([]byte(probe))
+		err := validateConfig(ctx, []byte(probe))
 		if err != nil && !strings.Contains(err.Error(), "vnext") {
 			return fmt.Errorf("check Xray settings format: %w", err)
 		}

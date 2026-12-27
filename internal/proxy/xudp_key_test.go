@@ -1,9 +1,23 @@
 package proxy
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestXUDPBaseKeyPersistsAcrossRestarts(t *testing.T) {
-	t.Parallel()
+	// Only answer the manager's config checks. Never start a real service.
+	bin := t.TempDir()
+	const validator = `#!/bin/sh
+[ "$2" = "-test" ] || exit 1
+read -r line
+[ -n "$line" ]
+`
+	if err := os.WriteFile(filepath.Join(bin, "xray"), []byte(validator), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
 
 	mgr, err := newManager(t.TempDir(), true)
 	if err != nil {
@@ -37,7 +51,7 @@ func TestXUDPBaseKeyPersistsAcrossRestarts(t *testing.T) {
 	if err != nil || stored.XUDPBaseKey != first {
 		t.Fatalf("key not persisted: %#v err=%v", stored, err)
 	}
-	if err := mgr.write("xray1", meta.Link, &Link{Protocol: ProtoVLESS, Address: meta.Address, Port: meta.Port}, meta.InboundPort, false, stored.XUDPBaseKey, []byte(`{}`)); err != nil {
+	if err := mgr.Update("xray1", meta.Link); err != nil {
 		t.Fatal(err)
 	}
 	if stored, err = mgr.store.readMeta("xray1"); err != nil || stored.XUDPBaseKey != first {

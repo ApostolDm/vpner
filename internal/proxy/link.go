@@ -88,15 +88,15 @@ func ParseLink(raw string) (*Link, error) {
 	raw = strings.TrimSpace(raw)
 	switch {
 	case strings.HasPrefix(raw, "vless://"):
-		return parseVLESS(raw)
+		return parseURLLink(raw, ProtoVLESS)
 	case strings.HasPrefix(raw, "vmess://"):
 		return parseVMESS(raw)
 	case strings.HasPrefix(raw, "ss://"):
 		return parseSS(raw)
 	case strings.HasPrefix(raw, "trojan://"):
-		return parseTrojan(raw)
+		return parseURLLink(raw, ProtoTrojan)
 	case strings.HasPrefix(raw, "hysteria2://"), strings.HasPrefix(raw, "hy2://"):
-		return parseHysteria2(raw)
+		return parseURLLink(raw, ProtoHysteria2)
 	case strings.HasPrefix(raw, "tuic://"):
 		return nil, fmt.Errorf("TUIC is not supported by Xray-core (3x-ui runs it inside the panel); use a vless/vmess/trojan/shadowsocks/hysteria2 inbound instead")
 	case strings.HasPrefix(raw, "vpn://"), strings.HasPrefix(raw, "wireguard://"), strings.HasPrefix(raw, "wg://"), strings.HasPrefix(raw, "[Interface]"):
@@ -106,64 +106,33 @@ func ParseLink(raw string) (*Link, error) {
 	}
 }
 
-func parseVLESS(raw string) (*Link, error) {
+func parseURLLink(raw string, protocol Protocol) (*Link, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "vless" {
-		return nil, fmt.Errorf("invalid VLESS URL")
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s URL", protocol)
 	}
-	q := query(u.Query())
-
+	q := fields{query: u.Query()}
 	l := linkFromQuery(q)
-	l.Protocol = ProtoVLESS
+	l.Protocol = protocol
 	l.Tag = firstNonEmpty(q.get("tag"), u.Fragment)
 	l.Address = u.Hostname()
 	l.Port = atoiDefault(u.Port(), 443)
-	l.UUID = u.User.Username()
-	l.Encryption = q.get("encryption")
-	l.Flow = q.get("flow")
-	return l, nil
-}
-
-func parseTrojan(raw string) (*Link, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "trojan" {
-		return nil, fmt.Errorf("invalid Trojan URL")
+	if protocol == ProtoVLESS {
+		l.UUID = u.User.Username()
+		l.Encryption = q.get("encryption")
+		l.Flow = q.get("flow")
+		return l, nil
 	}
-	password := u.User.Username()
+	l.Password = u.User.Username()
 	if rest, ok := u.User.Password(); ok {
-		password += ":" + rest
+		l.Password += ":" + rest
 	}
-	if password == "" {
-		return nil, fmt.Errorf("invalid Trojan URL: missing password")
+	if protocol == ProtoTrojan {
+		if l.Password == "" {
+			return nil, fmt.Errorf("invalid Trojan URL: missing password")
+		}
+		return l, nil
 	}
-	q := query(u.Query())
-
-	l := linkFromQuery(q)
-	l.Protocol = ProtoTrojan
-	l.Tag = firstNonEmpty(q.get("tag"), u.Fragment)
-	l.Address = u.Hostname()
-	l.Port = atoiDefault(u.Port(), 443)
-	l.Password = password
-	return l, nil
-}
-
-func parseHysteria2(raw string) (*Link, error) {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "hysteria2" && u.Scheme != "hy2") {
-		return nil, fmt.Errorf("invalid Hysteria2 URL")
-	}
-	auth := u.User.Username()
-	if rest, ok := u.User.Password(); ok {
-		auth += ":" + rest
-	}
-	q := query(u.Query())
-
-	l := linkFromQuery(q)
-	l.Protocol = ProtoHysteria2
-	l.Tag = firstNonEmpty(q.get("tag"), u.Fragment)
-	l.Address = u.Hostname()
-	l.Port = atoiDefault(u.Port(), 443)
-	l.Password = auth
 	l.Network = "hysteria"
 	l.Security = "tls"
 	l.PinnedPeerCertSha256 = firstNonEmpty(q.get("pinSHA256"), l.PinnedPeerCertSha256)
@@ -179,11 +148,20 @@ func parseHysteria2(raw string) (*Link, error) {
 	return l, nil
 }
 
-func linkFromQuery(q query) *Link {
+func linkFromQuery(q fields) *Link {
+	l := q.stream()
+	l.Network = firstNonEmpty(q.get("type", "transport", "network", "net"), "tcp")
+	l.Security = inferSecurity(q)
+	l.HeaderType = q.get("headerType", "header")
+	l.Mode = q.get("mode")
+	l.Extra = jsonObject(q.get("extra"))
+	return l
+}
+
+// Stream options have the same aliases in query strings and VMess JSON.
+// Transport and security selection are protocol-specific.
+func (q fields) stream() *Link {
 	return &Link{
-		Network:              firstNonEmpty(q.get("type", "transport", "network", "net"), "tcp"),
-		Security:             inferSecurity(q),
-		HeaderType:           q.get("headerType", "header"),
 		Path:                 q.get("path"),
 		Host:                 q.get("host"),
 		SNI:                  q.get("sni", "serverName", "peer"),
@@ -199,7 +177,6 @@ func linkFromQuery(q query) *Link {
 		PinnedPeerCertSha256: q.get("pcs", "pinnedPeerCertSha256"),
 		ServiceName:          q.get("serviceName", "service"),
 		Authority:            q.get("authority"),
-		Mode:                 q.get("mode"),
 		MultiMode:            q.boolGet("multiMode"),
 		IdleTimeout:          q.intGet("idle_timeout", "idleTimeout"),
 		HealthCheckTimeout:   q.intGet("health_check_timeout", "healthCheckTimeout"),
@@ -216,12 +193,11 @@ func linkFromQuery(q query) *Link {
 		Congestion:           q.boolGet("congestion"),
 		AcceptProxyProtocol:  q.boolGet("acceptProxyProtocol"),
 		XPaddingBytes:        q.get("x_padding_bytes", "xPaddingBytes"),
-		Extra:                jsonObject(q.get("extra")),
 		FinalMask:            jsonObject(q.get("fm", "finalmask")),
 	}
 }
 
-func inferSecurity(q query) string {
+func inferSecurity(q fields) string {
 	switch security := strings.ToLower(q.get("security")); {
 	case security != "":
 		return security
@@ -243,7 +219,7 @@ func jsonObject(raw string) map[string]any {
 	if err != nil || len(m) == 0 {
 		return nil
 	}
-	return map[string]any(m)
+	return m
 }
 
 func parseVMESS(raw string) (*Link, error) {
@@ -251,11 +227,13 @@ func parseVMESS(raw string) (*Link, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid base64: %w", err)
 	}
-	p, err := decodeJSONMap(decoded)
+	obj, err := decodeJSONMap(decoded)
 	if err != nil {
 		return nil, fmt.Errorf("invalid VMess JSON: %w", err)
 	}
 
+	p := fields{object: obj}
+	l := p.stream()
 	network := strings.ToLower(p.get("net", "network"))
 	headerType := p.get("type")
 
@@ -272,7 +250,7 @@ func parseVMESS(raw string) (*Link, error) {
 		headerType = ""
 	}
 	var mode string
-	multiMode := p.bool("multiMode") || strings.EqualFold(p.get("mode"), "multi")
+	multiMode := l.MultiMode || strings.EqualFold(p.get("mode"), "multi")
 	switch canonicalNetwork(network) {
 	case "grpc":
 		multiMode = multiMode || strings.EqualFold(headerType, "multi")
@@ -294,52 +272,21 @@ func parseVMESS(raw string) (*Link, error) {
 		}
 	}
 
-	return &Link{
-		Protocol:             ProtoVMESS,
-		Tag:                  p.get("ps", "remark", "remarks", "name"),
-		Address:              p.get("add", "address", "server"),
-		Port:                 p.int("port", "serverPort"),
-		UUID:                 p.get("id", "uuid"),
-		AlterID:              p.int("aid", "alterId"),
-		Cipher:               cipher,
-		Network:              network,
-		Security:             security,
-		HeaderType:           headerType,
-		Host:                 p.get("host"),
-		Path:                 p.get("path"),
-		SNI:                  p.get("sni", "serverName", "peer"),
-		ALPN:                 p.get("alpn"),
-		Fingerprint:          p.get("fp", "fingerprint"),
-		AllowInsecure:        p.bool("allowInsecure", "insecure"),
-		PublicKey:            p.get("pbk", "publicKey"),
-		ShortID:              p.get("sid", "shortId"),
-		MLDSA65Verify:        p.get("pqv", "mldsa65Verify"),
-		SpiderX:              p.get("spx", "spiderX"),
-		ECH:                  p.get("ech", "echConfigList"),
-		VerifyPeerCertByName: p.get("vcn", "verifyPeerCertByName"),
-		PinnedPeerCertSha256: p.get("pcs", "pinnedPeerCertSha256"),
-		ServiceName:          firstNonEmpty(p.get("serviceName", "service"), grpcServiceFromPath(network, p.get("path"))),
-		Authority:            p.get("authority"),
-		Mode:                 mode,
-		MultiMode:            multiMode,
-		IdleTimeout:          p.int("idle_timeout", "idleTimeout"),
-		HealthCheckTimeout:   p.int("health_check_timeout", "healthCheckTimeout"),
-		PermitWithoutStream:  p.bool("permit_without_stream", "permitWithoutStream"),
-		InitialWindowsSize:   p.int("initial_windows_size", "initialWindowsSize"),
-		UserAgent:            p.get("user_agent", "userAgent"),
-		Seed:                 p.get("seed"),
-		MTU:                  p.int("mtu"),
-		TTI:                  p.int("tti"),
-		UplinkCapacity:       p.int("uplinkCapacity", "upCap"),
-		DownlinkCapacity:     p.int("downlinkCapacity", "downCap"),
-		ReadBufferSize:       p.int("readBufferSize"),
-		WriteBufferSize:      p.int("writeBufferSize"),
-		Congestion:           p.bool("congestion"),
-		AcceptProxyProtocol:  p.bool("acceptProxyProtocol"),
-		XPaddingBytes:        p.get("x_padding_bytes", "xPaddingBytes"),
-		Extra:                vmessExtra(p),
-		FinalMask:            jsonObject(p.get("fm", "finalmask")),
-	}, nil
+	l.Protocol = ProtoVMESS
+	l.Tag = p.get("ps", "remark", "remarks", "name")
+	l.Address = p.get("add", "address", "server")
+	l.Port = p.intGet("port", "serverPort")
+	l.UUID = p.get("id", "uuid")
+	l.AlterID = p.intGet("aid", "alterId")
+	l.Cipher = cipher
+	l.Network = network
+	l.Security = security
+	l.HeaderType = headerType
+	l.ServiceName = firstNonEmpty(l.ServiceName, grpcServiceFromPath(network, l.Path))
+	l.Mode = mode
+	l.MultiMode = multiMode
+	l.Extra = vmessExtra(obj)
+	return l, nil
 }
 
 func xhttpMode(raw string) string {
@@ -366,7 +313,7 @@ var xhttpExtraKeys = []string{
 	"noGRPCHeader", "noSSEHeader", "xmux", "downloadSettings", "headers", "sessionPlacement", "sessionKey",
 }
 
-func vmessExtra(p jsonMap) map[string]any {
+func vmessExtra(p jobj) map[string]any {
 	if raw, ok := p["extra"]; ok {
 		switch v := raw.(type) {
 		case string:
@@ -406,7 +353,6 @@ func parseSS(raw string) (*Link, error) {
 
 	var userInfo, hostPort string
 	if i := strings.LastIndexByte(body, '@'); i >= 0 {
-
 		userInfo, hostPort = body[:i], body[i+1:]
 		if decoded := unescape(userInfo); strings.Contains(decoded, ":") {
 			userInfo = decoded
@@ -418,16 +364,16 @@ func parseSS(raw string) (*Link, error) {
 			userInfo = string(raw)
 		}
 	} else {
-
 		decoded, err := decodeBase64(body)
 		if err != nil {
 			return nil, fmt.Errorf("invalid base64 payload: %w", err)
 		}
-		i := strings.LastIndexByte(string(decoded), '@')
+		payload := string(decoded)
+		i := strings.LastIndexByte(payload, '@')
 		if i < 0 {
 			return nil, fmt.Errorf("unsupported SS link format")
 		}
-		userInfo, hostPort = string(decoded)[:i], string(decoded)[i+1:]
+		userInfo, hostPort = payload[:i], payload[i+1:]
 	}
 
 	method, password, err := splitColon(userInfo, "SS credentials")
@@ -442,7 +388,7 @@ func parseSS(raw string) (*Link, error) {
 	link := &Link{Network: "tcp"}
 	if rawQuery != "" {
 		if vals, err := url.ParseQuery(rawQuery); err == nil {
-			q := query(vals)
+			q := fields{query: vals}
 			link = linkFromQuery(q)
 			if err := applySSPlugin(link, q.get("plugin")); err != nil {
 				return nil, err
@@ -458,53 +404,45 @@ func parseSS(raw string) (*Link, error) {
 	return link, nil
 }
 
-type query url.Values
+type fields struct {
+	query  url.Values
+	object jobj
+}
 
-func (q query) get(keys ...string) string {
-	for _, k := range keys {
-		if v := url.Values(q).Get(k); v != "" {
-			return v
+func (f fields) get(keys ...string) string {
+	for _, key := range keys {
+		var value string
+		if f.query != nil {
+			value = f.query.Get(key)
+		} else if v := f.object[key]; v != nil {
+			value = stringify(v)
+		}
+		if value != "" {
+			return value
 		}
 	}
 	return ""
 }
 
-func (q query) intGet(keys ...string) int   { return atoiDefault(q.get(keys...), 0) }
-func (q query) boolGet(keys ...string) bool { return parseBool(q.get(keys...)) }
-
-type jsonMap map[string]any
-
-func (m jsonMap) get(keys ...string) string {
-	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			if s := stringify(v); s != "" {
-				return s
-			}
-		}
-	}
-	return ""
-}
-
-func (m jsonMap) int(keys ...string) int   { return atoiDefault(m.get(keys...), 0) }
-func (m jsonMap) bool(keys ...string) bool { return parseBool(m.get(keys...)) }
+func (f fields) intGet(keys ...string) int   { return atoiDefault(f.get(keys...), 0) }
+func (f fields) boolGet(keys ...string) bool { return parseBool(f.get(keys...)) }
 
 func decodeBase64(raw string) ([]byte, error) {
 	raw = strings.TrimSpace(raw)
-	for _, enc := range []*base64.Encoding{
-		base64.StdEncoding, base64.RawStdEncoding,
-		base64.URLEncoding, base64.RawURLEncoding,
-	} {
-		if data, err := enc.DecodeString(raw); err == nil {
-			return data, nil
-		}
+	encoding := base64.StdEncoding
+	if strings.ContainsAny(raw, "-_") {
+		encoding = base64.URLEncoding
 	}
-	return nil, fmt.Errorf("invalid base64 payload")
+	if !strings.HasSuffix(raw, "=") {
+		encoding = encoding.WithPadding(base64.NoPadding)
+	}
+	return encoding.DecodeString(raw)
 }
 
-func decodeJSONMap(raw []byte) (jsonMap, error) {
+func decodeJSONMap(raw []byte) (jobj, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var m jsonMap
+	var m jobj
 	if err := dec.Decode(&m); err != nil {
 		return nil, err
 	}
@@ -543,7 +481,7 @@ func splitColon(raw, what string) (string, string, error) {
 }
 
 func splitHostPort(raw string) (string, int, error) {
-	raw = strings.TrimSpace(raw)
+	raw = strings.TrimSuffix(strings.TrimSpace(raw), "/")
 	if raw == "" {
 		return "", 0, fmt.Errorf("invalid SS address section")
 	}
@@ -599,6 +537,9 @@ func firstNonEmpty(values ...string) string {
 }
 
 func atoiDefault(s string, def int) int {
+	if s == "" {
+		return def
+	}
 	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
 		return n
 	}

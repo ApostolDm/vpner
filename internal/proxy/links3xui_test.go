@@ -315,9 +315,8 @@ func TestDuplicateDetectionReRendersStoredLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	parsed, _ := ParseLink(link)
-	dup, err := mgr.isDuplicate(buildOutbound(parsed), "")
-	if err != nil || !dup {
-		t.Fatalf("same link stored under the legacy splithttp naming must be a duplicate: dup=%v err=%v", dup, err)
+	if _, err := mgr.scanProfiles(parsed, buildOutbound(parsed), ""); err != errDuplicate {
+		t.Fatalf("same link stored under the legacy splithttp naming must be a duplicate: %v", err)
 	}
 }
 

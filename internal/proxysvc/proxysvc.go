@@ -8,11 +8,14 @@ import (
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/logx"
-	proxy "github.com/ApostolDmitry/vpner/internal/proxy"
+	"github.com/ApostolDmitry/vpner/internal/proxy"
 )
 
 type procEntry struct {
 	cancel    context.CancelFunc
+	ready     chan struct{}
+	done      chan struct{}
+	startErr  error // read only after done closes
 	startedAt time.Time
 	restarts  int
 	lastExit  string
@@ -23,7 +26,7 @@ type Service struct {
 	manager *proxy.Manager
 	process map[string]*procEntry
 
-	start func(context.Context, string) error
+	start func(context.Context, string, func()) error
 
 	startGrace  time.Duration
 	baseBackoff time.Duration
@@ -43,106 +46,138 @@ func New(x *proxy.Manager) *Service {
 	}
 }
 
-func (x *Service) StartAuto() error {
-	return x.startChains(x.manager.ListAuto)
+func (x *Service) StartAuto(ctx context.Context) error {
+	return x.startChains(ctx, x.manager.ListAuto)
 }
 
-func (x *Service) startChains(listFn func() ([]string, error)) error {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-
+func (x *Service) startChains(ctx context.Context, listFn func() ([]string, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	list, err := listFn()
 	if err != nil {
 		return err
 	}
 
+	// Overlap independent grace periods. Never hold the process lock while
+	// waiting for a launch, process exit or restart delay.
+	x.mu.Lock()
+	pending := make([]*procEntry, len(list))
+	for i, chain := range list {
+		if x.process[chain] == nil {
+			pending[i] = x.startLocked(ctx, chain)
+		}
+	}
+	x.mu.Unlock()
+
 	var errs []error
-	for _, chain := range list {
-		if x.checkRunning(chain) {
-			continue
-		}
-		if err := x.startLocked(chain); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", chain, err))
+	for i, entry := range pending {
+		if entry != nil {
+			if err := entry.awaitStart(list[i]); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
-func (x *Service) StartOne(chainName string) error {
+func (x *Service) StartOne(name string) error {
 	x.mu.Lock()
-	defer x.mu.Unlock()
-	if x.checkRunning(chainName) {
-		return fmt.Errorf("xray: chain %s already started", chainName)
+	if x.process[name] != nil {
+		x.mu.Unlock()
+		return fmt.Errorf("xray: chain %s already started", name)
 	}
-	return x.startLocked(chainName)
+	entry := x.startLocked(context.Background(), name)
+	x.mu.Unlock()
+	return entry.awaitStart(name)
 }
 
-func (x *Service) StopOne(chainName string) error {
+func (x *Service) StopOne(name string) error {
 	x.mu.Lock()
-	defer x.mu.Unlock()
-	entry, ok := x.process[chainName]
-	if !ok {
-		return fmt.Errorf("%s not running", chainName)
+	entry := x.process[name]
+	x.mu.Unlock()
+	if entry == nil {
+		return fmt.Errorf("%s not running", name)
 	}
 	entry.cancel()
-	delete(x.process, chainName)
-	logx.Infof("Xray stopped: %s", chainName)
+	// The next start must be able to bind the same inbound port.
+	<-entry.done
+	logx.Infof("Xray stopped: %s", name)
 	return nil
 }
 
 func (x *Service) StopAll() {
 	x.mu.Lock()
-	defer x.mu.Unlock()
-
-	for name, entry := range x.process {
+	entries := make([]*procEntry, 0, len(x.process))
+	for _, entry := range x.process {
 		entry.cancel()
-		logx.Infof("Xray stopped: %s", name)
+		entries = append(entries, entry)
 	}
-	x.process = make(map[string]*procEntry)
+	x.mu.Unlock()
+	for _, entry := range entries {
+		<-entry.done
+	}
 }
 
-func (x *Service) startLocked(name string) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	entry := &procEntry{cancel: cancel, startedAt: time.Now()}
+func (x *Service) startLocked(parent context.Context, name string) *procEntry {
+	ctx, cancel := context.WithCancel(parent)
+	entry := &procEntry{cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), startedAt: time.Now()}
 	x.process[name] = entry
-	errCh := make(chan error, 1)
-
-	go x.supervise(ctx, name, entry, errCh)
-
-	select {
-	case err := <-errCh:
-		if err != nil {
-			return fmt.Errorf("xray exited (%s): %w", name, err)
-		}
-		logx.Infof("Xray (%s) exited normally", name)
-	case <-time.After(x.startGrace):
-		logx.Infof("Xray (%s) started successfully", name)
-	}
-	return nil
+	go x.supervise(ctx, name, entry)
+	return entry
 }
 
-func (x *Service) supervise(ctx context.Context, name string, entry *procEntry, errCh chan error) {
+func (e *procEntry) awaitStart(name string) error {
+	select {
+	case <-e.ready:
+		logx.Infof("Xray (%s) started successfully", name)
+		return nil
+	case <-e.done:
+		if e.startErr != nil {
+			return fmt.Errorf("xray exited (%s): %w", name, e.startErr)
+		}
+		return fmt.Errorf("xray (%s) stopped during startup", name)
+	}
+}
+
+func (x *Service) supervise(ctx context.Context, name string, entry *procEntry) {
+	defer close(entry.done)
+	defer func() {
+		entry.cancel()
+		x.mu.Lock()
+		delete(x.process, name)
+		x.mu.Unlock()
+	}()
 	defer logx.Recover("xray supervisor " + name)
 	backoff := x.baseBackoff
 	first := true
-	for {
+	for ctx.Err() == nil {
+		var grace *time.Timer
 		runStart := time.Now()
-		err := x.start(ctx, name)
-		ran := time.Since(runStart)
-
-		if first {
-			first = false
-			select {
-			case errCh <- err:
-			default:
+		err := x.start(ctx, name, func() {
+			// A slow config check is not evidence that Xray is running.
+			runStart = time.Now()
+			x.mu.Lock()
+			entry.startedAt = runStart
+			x.mu.Unlock()
+			if first {
+				grace = time.AfterFunc(x.startGrace, func() {
+					if ctx.Err() == nil {
+						close(entry.ready)
+					}
+				})
 			}
-			if err != nil && ran < x.startGrace {
-				x.forget(name, entry)
+		})
+		ran := time.Since(runStart)
+		if first {
+			if grace == nil || grace.Stop() || ctx.Err() != nil {
+				entry.startErr = err
 				return
 			}
+			first = false
 		}
 		if ctx.Err() != nil {
 			return
@@ -151,11 +186,11 @@ func (x *Service) supervise(ctx context.Context, name string, entry *procEntry, 
 		x.mu.Lock()
 		entry.restarts++
 		entry.lastExit = exitText(err)
+		restarts := entry.restarts
+		x.mu.Unlock()
 		if ran >= x.healthyRun {
 			backoff = x.baseBackoff
 		}
-		restarts := entry.restarts
-		x.mu.Unlock()
 
 		logx.Warnf("Xray (%s) exited after %s (%v); restart #%d in %s",
 			name, ran.Round(time.Second), err, restarts, backoff)
@@ -164,21 +199,8 @@ func (x *Service) supervise(ctx context.Context, name string, entry *procEntry, 
 			return
 		case <-time.After(backoff):
 		}
-		x.mu.Lock()
-		entry.startedAt = time.Now()
-		x.mu.Unlock()
-		if backoff *= 2; backoff > x.maxBackoff {
-			backoff = x.maxBackoff
-		}
+		backoff = min(backoff*2, x.maxBackoff)
 	}
-}
-
-func (x *Service) forget(name string, entry *procEntry) {
-	x.mu.Lock()
-	if x.process[name] == entry {
-		delete(x.process, name)
-	}
-	x.mu.Unlock()
 }
 
 func exitText(err error) string {
@@ -188,10 +210,20 @@ func exitText(err error) string {
 	return err.Error()
 }
 
+func (e *procEntry) running() bool {
+	select {
+	case <-e.ready:
+		return true
+	default:
+		return false
+	}
+}
+
 func (x *Service) IsRunning(name string) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.checkRunning(name)
+	entry := x.process[name]
+	return entry != nil && entry.running()
 }
 
 type ChainRuntime struct {
@@ -208,7 +240,7 @@ func (x *Service) Runtimes() map[string]ChainRuntime {
 	out := make(map[string]ChainRuntime, len(x.process))
 	for name, e := range x.process {
 		out[name] = ChainRuntime{
-			Running:  true,
+			Running:  e.running(),
 			Restarts: e.restarts,
 			LastExit: e.lastExit,
 			Uptime:   now.Sub(e.startedAt),
@@ -247,9 +279,4 @@ func (x *Service) IsChain(name string) bool {
 
 func (x *Service) Test(name string) (string, error) {
 	return x.manager.Test(name)
-}
-
-func (x *Service) checkRunning(name string) bool {
-	_, ok := x.process[name]
-	return ok
 }

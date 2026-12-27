@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -32,12 +35,7 @@ func (s *store) migrateLegacy() {
 			continue
 		}
 		name, ok := strings.CutSuffix(e.Name(), legacyExt)
-		if !ok {
-			continue
-		}
-		if s.exists(name) {
-
-			_ = removeIfExists(s.legacyPath(name))
+		if !ok || !validChainName(name) || s.exists(name) {
 			continue
 		}
 		if err := s.migrateOne(name); err != nil {
@@ -52,10 +50,20 @@ func (s *store) migrateOne(name string) error {
 		return err
 	}
 	var legacy legacyConfig
-	if err := yaml.Unmarshal(data, &legacy); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&legacy); err != nil {
 		return err
 	}
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("expected a single YAML document")
+	}
 
+	if len(legacy.Outbounds) == 0 {
+		return fmt.Errorf("legacy config has no outbounds")
+	}
 	protocol, host, port := legacyOutboundInfo(legacy.Outbounds)
 	meta := &chainMeta{
 		Protocol:    firstNonEmpty(legacy.Metadata.Protocol, protocol),
@@ -71,15 +79,45 @@ func (s *store) migrateOne(name string) error {
 		return err
 	}
 
-	if err := s.writeConfig(name, cfgJSON); err != nil {
+	// A previous migration may have stopped between writing the config and
+	// its metadata. Only resume if this really is the same generated config.
+	if existing, err := os.ReadFile(s.configPath(name)); err == nil {
+		if !bytes.Equal(existing, cfgJSON) {
+			return fmt.Errorf("conflicting JSON config already exists")
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := s.writeMeta(name, meta); err != nil {
+	if err := s.writeProfile(name, meta, cfgJSON); err != nil {
 		return err
 	}
 	_ = removeIfExists(s.legacyPath(name))
 	logx.Infof("xray: migrated legacy chain %s to JSON config", name)
 	return nil
+}
+
+// Keep a leftover YAML file as a backup when deleting a newer profile.
+// Otherwise the next daemon start would import the old chain and its autorun.
+func (s *store) archiveLegacy(name string) error {
+	path := s.legacyPath(name)
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) || (err == nil && info.IsDir()) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	backup, err := os.CreateTemp(s.dir, name+legacyExt+".bak-*")
+	if err != nil {
+		return err
+	}
+	if err = backup.Close(); err == nil {
+		err = os.Rename(path, backup.Name())
+	}
+	if err != nil {
+		_ = os.Remove(backup.Name())
+	}
+	return err
 }
 
 func legacyOutboundInfo(outbounds []map[string]any) (protocol, host string, port int) {

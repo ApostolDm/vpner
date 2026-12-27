@@ -62,7 +62,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		}
 	}
 
-	if err := r.xraySvc.StartAuto(); err != nil {
+	if err := r.xraySvc.StartAuto(ctx); err != nil && ctx.Err() == nil {
 		logx.Errorf("Failed to autostart xray chains: %v", err)
 	}
 	r.serverImpl.RestoreXrayRouting(true, true, "")
