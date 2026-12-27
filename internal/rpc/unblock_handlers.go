@@ -28,6 +28,11 @@ func (s *VpnerServer) UnblockList(ctx context.Context, _ *grpcpb.Empty) (*grpcpb
 }
 
 func (s *VpnerServer) UnblockAdd(ctx context.Context, req *grpcpb.UnblockAddRequest) (*grpcpb.GenericResponse, error) {
+	s.routeOpMu.Lock()
+	defer s.routeOpMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	vpnType, ok := s.resolveChainType(req.ChainName)
 	if !ok {
 		return errorGeneric(fmt.Sprintf("Failed to add rule: chain name %q does not exist", req.ChainName)), nil
@@ -48,6 +53,11 @@ func (s *VpnerServer) UnblockAdd(ctx context.Context, req *grpcpb.UnblockAddRequ
 }
 
 func (s *VpnerServer) UnblockDel(ctx context.Context, req *grpcpb.UnblockDelRequest) (*grpcpb.GenericResponse, error) {
+	s.routeOpMu.Lock()
+	defer s.routeOpMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	vpnType, chainName, err := s.unblock.DeleteRuleByPattern(req.Domain)
 	if err != nil {
 		return errorGeneric(fmt.Sprintf("Failed to delete rule: %v", err)), nil

@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	firewall "github.com/ApostolDmitry/vpner/internal/firewall"
+	"github.com/ApostolDmitry/vpner/internal/atomicfile"
+	"github.com/ApostolDmitry/vpner/internal/firewall"
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
 	"github.com/ApostolDmitry/vpner/internal/logx"
-	netif "github.com/ApostolDmitry/vpner/internal/netif"
+	"github.com/ApostolDmitry/vpner/internal/netif"
+	"github.com/ApostolDmitry/vpner/internal/proxysvc"
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 	"gopkg.in/yaml.v3"
 )
@@ -29,16 +32,21 @@ type defaultRoute struct {
 func (d defaultRoute) set() bool { return d.Type != "" && d.Chain != "" }
 
 func loadDefaultRoute(path string) (defaultRoute, error) {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return defaultRoute{}, nil
 	}
 	if err != nil {
 		return defaultRoute{}, err
 	}
+	defer file.Close()
 	var d defaultRoute
-	if err := yaml.Unmarshal(data, &d); err != nil {
+	dec := yaml.NewDecoder(file)
+	if err := dec.Decode(&d); err != nil && err != io.EOF {
 		return defaultRoute{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		return defaultRoute{}, fmt.Errorf("expected a single YAML document in %s", path)
 	}
 	if !d.set() {
 		return defaultRoute{}, nil
@@ -48,6 +56,10 @@ func loadDefaultRoute(path string) (defaultRoute, error) {
 
 func saveDefaultRoute(path string, d defaultRoute) error {
 	if !d.set() {
+		// os.Remove also removes empty directories. Only clear a state file.
+		if info, err := os.Lstat(path); err == nil && info.IsDir() {
+			return fmt.Errorf("default route file %s is a directory", path)
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -60,11 +72,7 @@ func saveDefaultRoute(path string, d defaultRoute) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicfile.Write(path, data, 0644)
 }
 
 func (s *VpnerServer) defaultRoute() defaultRoute {
@@ -130,9 +138,12 @@ func (s *VpnerServer) RefreshDefaultRoute() {
 	s.iptables.RefreshDefaultRoute()
 }
 
-func (s *VpnerServer) SetDefaultRoute(_ context.Context, req *grpcpb.DefaultRouteRequest) (*grpcpb.GenericResponse, error) {
+func (s *VpnerServer) SetDefaultRoute(ctx context.Context, req *grpcpb.DefaultRouteRequest) (*grpcpb.GenericResponse, error) {
 	s.routeOpMu.Lock()
 	defer s.routeOpMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if req.ChainName == "" {
 		return s.clearDefaultRoute()
@@ -156,23 +167,24 @@ func (s *VpnerServer) SetDefaultRoute(_ context.Context, req *grpcpb.DefaultRout
 		}
 	} else {
 		s.xrayMu.Lock()
-		running := s.xrayService.IsRunning(chain)
-		var applyErr error
-		if running {
-			applyErr = s.applyXrayRouting(chain)
+		defer s.xrayMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		s.xrayMu.Unlock()
-		if applyErr != nil {
-			return errorGeneric(fmt.Sprintf("Failed to configure routing for %s: %v", chain, applyErr)), nil
-		}
-		if !running {
+		if s.xrayService.IsRunning(chain) {
+			if err := s.applyXrayRouting(chain); err != nil {
+				return errorGeneric(fmt.Sprintf("Failed to configure routing for %s: %v", chain, err)), nil
+			}
+		} else {
 			pending = fmt.Sprintf("xray %s is stopped, it activates when the chain starts", chain)
 		}
 	}
 
 	restorePrev := func() {
 		if prev.set() {
-			_, _ = s.armDefaultRoute(prev)
+			if _, err := s.armDefaultRoute(prev); err != nil && !errors.Is(err, firewall.ErrDefaultRoutePending) {
+				logx.Errorf("restore previous default route: %v", err)
+			}
 		} else {
 			if err := s.iptables.ClearDefaultTarget(); err != nil {
 				logx.Errorf("rollback default route: %v", err)
@@ -235,14 +247,17 @@ func (s *VpnerServer) clearDefaultRoute() (*grpcpb.GenericResponse, error) {
 	if err := s.iptables.ClearDefaultTarget(); err != nil {
 		return errorGeneric(fmt.Sprintf("Failed to clear default route: %v", err)), nil
 	}
+	if err := saveDefaultRoute(s.routeFile, defaultRoute{}); err != nil {
+		if _, restoreErr := s.armDefaultRoute(prev); restoreErr != nil && !errors.Is(restoreErr, firewall.ErrDefaultRoutePending) {
+			err = errors.Join(err, fmt.Errorf("restore previous route: %w", restoreErr))
+		}
+		return errorGeneric(fmt.Sprintf("Failed to clear default route state: %v", err)), nil
+	}
 	s.setRoute(defaultRoute{})
 	if vpnkind.IsRouterManaged(prev.Type) {
 		if err := s.dropMarkRoutingIfUnused(prev.Type, prev.Chain); err != nil {
 			logx.Warnf("default route: release %s: %v", prev.Chain, err)
 		}
-	}
-	if err := saveDefaultRoute(s.routeFile, defaultRoute{}); err != nil {
-		return errorGeneric(fmt.Sprintf("Default route disabled, but the state file was not updated (it returns after a restart): %v", err)), nil
 	}
 	return successGeneric("Default route disabled: per-rule routing is active"), nil
 }
@@ -254,7 +269,7 @@ func (s *VpnerServer) fallbackStatus() string {
 	return "LAN traffic may use the WAN"
 }
 
-func (s *VpnerServer) defaultRouteStatus() *grpcpb.DefaultRouteStatus {
+func (s *VpnerServer) defaultRouteStatus(runtimes map[string]proxysvc.ChainRuntime) *grpcpb.DefaultRouteStatus {
 	d := s.defaultRoute()
 	st := &grpcpb.DefaultRouteStatus{KillSwitch: s.iptables.KillSwitchEnabled(), KillSwitchError: s.iptables.KillSwitchError()}
 	if !d.set() {
@@ -280,9 +295,9 @@ func (s *VpnerServer) defaultRouteStatus() *grpcpb.DefaultRouteStatus {
 			st.Reason = fmt.Sprintf("interface %s lost its route, %s", d.Chain, s.fallbackStatus())
 		}
 	} else {
-		rt := s.xrayService.Runtimes()[d.Chain]
+		rt := runtimes[d.Chain]
 		switch {
-		case !s.xrayService.IsRunning(d.Chain):
+		case !rt.Running:
 			st.Reason = fmt.Sprintf("xray %s is stopped", d.Chain)
 			if info, err := s.xrayService.GetInfo(d.Chain); err == nil && !info.AutoRun {
 				st.Reason += fmt.Sprintf(" (autorun is off, it will not start at boot: vpnerctl xray autorun %s --enable)", d.Chain)

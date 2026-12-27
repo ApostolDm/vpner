@@ -17,15 +17,15 @@ func (s *VpnerServer) XrayList(_ context.Context, _ *grpcpb.Empty) (*grpcpb.Xray
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to retrieve Xray list: %v", err)
 	}
-	var xrayConfigs []*grpcpb.XrayInfo
+	xrayConfigs := make([]*grpcpb.XrayInfo, 0, len(xrayList))
+	runtimes := s.xrayService.Runtimes()
 	for name, config := range xrayList {
-		isRunning := s.xrayService.IsRunning(name)
 		xrayConfigs = append(xrayConfigs, &grpcpb.XrayInfo{
 			ChainName: name,
 			Host:      config.Host,
 			Port:      int32(config.Port),
 			AutoRun:   config.AutoRun,
-			Status:    isRunning,
+			Status:    runtimes[name].Running,
 			Type:      config.Type,
 		})
 	}
@@ -35,23 +35,21 @@ func (s *VpnerServer) XrayList(_ context.Context, _ *grpcpb.Empty) (*grpcpb.Xray
 	return &grpcpb.XrayListResponse{List: xrayConfigs}, nil
 }
 
-func (s *VpnerServer) XrayManage(_ context.Context, req *grpcpb.XrayManageRequest) (*grpcpb.GenericResponse, error) {
-	switch req.Act {
-	case grpcpb.ManageAction_START:
+func (s *VpnerServer) XrayManage(ctx context.Context, req *grpcpb.XrayManageRequest) (*grpcpb.GenericResponse, error) {
+	if req.Act == grpcpb.ManageAction_START || req.Act == grpcpb.ManageAction_STOP {
 		s.xrayMu.Lock()
 		defer s.xrayMu.Unlock()
-		if err := s.xrayService.StartOne(req.ChainName); err != nil {
-			return errorGeneric(fmt.Sprintf("Failed to start Xray: %v", err)), nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if err := s.applyXrayRouting(req.ChainName); err != nil {
-			_ = s.xrayService.StopOne(req.ChainName)
-			_ = s.removeXrayRouting(req.ChainName)
-			return errorGeneric(fmt.Sprintf("Failed to configure routing: %v", err)), nil
+	}
+	switch req.Act {
+	case grpcpb.ManageAction_START:
+		if err := s.startXrayRouting(req.ChainName); err != nil {
+			return errorGeneric(err.Error()), nil
 		}
 		return successGeneric(fmt.Sprintf("Xray started successfully: %s", req.ChainName)), nil
 	case grpcpb.ManageAction_STOP:
-		s.xrayMu.Lock()
-		defer s.xrayMu.Unlock()
 		if err := s.xrayService.StopOne(req.ChainName); err != nil {
 			return errorGeneric(fmt.Sprintf("Failed to stop Xray: %v", err)), nil
 		}
@@ -123,32 +121,35 @@ func (s *VpnerServer) HookRestore(ctx context.Context, _ *grpcpb.Empty) (*grpcpb
 	return successGeneric("Routing restore triggered"), nil
 }
 
-func (s *VpnerServer) XrayCreate(_ context.Context, req *grpcpb.XrayCreateRequest) (*grpcpb.GenericResponse, error) {
+func (s *VpnerServer) XrayCreate(ctx context.Context, req *grpcpb.XrayCreateRequest) (*grpcpb.GenericResponse, error) {
+	s.xrayMu.Lock()
+	defer s.xrayMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	name, err := s.xrayService.Create(req.Link, req.AutoRun)
 	if err != nil {
 		return errorGeneric(fmt.Sprintf("Failed to create Xray: %v", err)), nil
 	}
 	if req.AutoRun {
-		s.xrayMu.Lock()
-		defer s.xrayMu.Unlock()
-		if err := s.xrayService.StartOne(name); err != nil {
+		if err := s.startXrayRouting(name); err != nil {
 			return errorGeneric(fmt.Sprintf("Xray created as %s but failed to start: %v", name, err)), nil
-		}
-		if err := s.applyXrayRouting(name); err != nil {
-			_ = s.xrayService.StopOne(name)
-			_ = s.removeXrayRouting(name)
-			return errorGeneric(fmt.Sprintf("Failed to configure routing: %v", err)), nil
 		}
 	}
 	return successGeneric(fmt.Sprintf("Xray created successfully: %s", name)), nil
 }
 
-func (s *VpnerServer) XrayUpdate(_ context.Context, req *grpcpb.XrayUpdateRequest) (*grpcpb.GenericResponse, error) {
+func (s *VpnerServer) XrayUpdate(ctx context.Context, req *grpcpb.XrayUpdateRequest) (*grpcpb.GenericResponse, error) {
 	if req.ChainName == "" {
 		return errorGeneric("Chain name is required"), nil
 	}
 	if req.Link == "" {
 		return errorGeneric("Subscription link is required"), nil
+	}
+	s.xrayMu.Lock()
+	defer s.xrayMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if !s.xrayService.IsChain(req.ChainName) {
 		return errorGeneric(fmt.Sprintf("No such Xray chain: %s", req.ChainName)), nil
@@ -156,8 +157,6 @@ func (s *VpnerServer) XrayUpdate(_ context.Context, req *grpcpb.XrayUpdateReques
 	if err := s.xrayService.Update(req.ChainName, req.Link); err != nil {
 		return errorGeneric(fmt.Sprintf("Failed to update Xray: %v", err)), nil
 	}
-	s.xrayMu.Lock()
-	defer s.xrayMu.Unlock()
 	if s.xrayService.IsRunning(req.ChainName) {
 		if err := s.xrayService.StopOne(req.ChainName); err != nil {
 			return errorGeneric(fmt.Sprintf("Failed to stop Xray for restart: %v", err)), nil
@@ -178,25 +177,38 @@ func (s *VpnerServer) XrayTest(_ context.Context, req *grpcpb.XrayRequest) (*grp
 	return successGeneric(report), nil
 }
 
-func (s *VpnerServer) XrayDelete(_ context.Context, req *grpcpb.XrayRequest) (*grpcpb.GenericResponse, error) {
+func (s *VpnerServer) XrayDelete(ctx context.Context, req *grpcpb.XrayRequest) (*grpcpb.GenericResponse, error) {
+	s.routeOpMu.Lock()
+	defer s.routeOpMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.isDefaultRoute(vpnkind.Xray.String(), req.ChainName) {
 		return errorGeneric(fmt.Sprintf("Chain %s is the default route; run 'vpnerctl route split' first", req.ChainName)), nil
 	}
 	s.xrayMu.Lock()
 	defer s.xrayMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !s.xrayService.IsChain(req.ChainName) {
+		return errorGeneric(fmt.Sprintf("No such Xray chain: %s", req.ChainName)), nil
+	}
+	// Commit rule removal before stopping the process. A write failure
+	// must leave the existing profile and its routing usable.
+	if err := s.unblock.DelChain(vpnkind.Xray.String(), req.ChainName); err != nil {
+		return errorGeneric(fmt.Sprintf("Failed to delete unblock chain: %v", err)), nil
+	}
 	if s.xrayService.IsRunning(req.ChainName) {
 		if err := s.xrayService.StopOne(req.ChainName); err != nil {
-			return errorGeneric(fmt.Sprintf("Failed to stop Xray: %v", err)), nil
+			return errorGeneric(fmt.Sprintf("Rules cleared, but failed to stop Xray: %v", err)), nil
 		}
-		if err := s.removeXrayRouting(req.ChainName); err != nil {
-			return errorGeneric(fmt.Sprintf("Failed to cleanup routing: %v", err)), nil
-		}
+	}
+	if err := s.removeXrayRouting(req.ChainName); err != nil {
+		return errorGeneric(fmt.Sprintf("Rules cleared, but failed to clean up routing: %v", err)), nil
 	}
 	if err := s.xrayService.Delete(req.ChainName); err != nil {
 		return errorGeneric(fmt.Sprintf("Failed to delete Xray: %v", err)), nil
-	}
-	if err := s.unblock.DelChain(vpnkind.Xray.String(), req.ChainName); err != nil {
-		return errorGeneric(fmt.Sprintf("Failed to delete unblock chain: %v", err)), nil
 	}
 	return successGeneric(fmt.Sprintf("Xray deleted successfully: %s", req.ChainName)), nil
 }

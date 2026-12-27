@@ -49,3 +49,27 @@ func TestDefaultRouteStateRoundTrip(t *testing.T) {
 		t.Fatal("corrupt state must surface an error")
 	}
 }
+
+func TestDefaultRouteRejectsExtraDocuments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultRouteFileName)
+	data := []byte("type: OpenVPN\nchain: OpenVPN0\n---\ntype: Xray\nchain: xray1\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadDefaultRoute(path); err == nil {
+		t.Fatal("ignored a second route document that would be lost on the next save")
+	}
+}
+
+func TestDefaultRouteClearPreservesDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultRouteFileName)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveDefaultRoute(path, defaultRoute{}); err == nil {
+		t.Fatal("cleared route state by removing an unrelated directory")
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Fatalf("route directory lost: %v, %v", info, err)
+	}
+}

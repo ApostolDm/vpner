@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"time"
 
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
@@ -11,37 +12,41 @@ import (
 )
 
 func (s *VpnerServer) Status(_ context.Context, _ *grpcpb.Empty) (*grpcpb.StatusResponse, error) {
+	port := s.dns.BoundPort()
 	resp := &grpcpb.StatusResponse{
 		Version:       s.info.Version,
 		UptimeSeconds: int64(time.Since(s.info.StartedAt).Seconds()),
-		DnsRunning:    s.dns.IsRunning(),
-		DnsPort:       int32(s.info.DNSPort),
+		DnsRunning:    port != 0,
+		DnsPort:       int32(port),
 		TproxyEnabled: s.info.TProxyEnabled,
+	}
+	if !resp.DnsRunning {
+		resp.DnsPort = int32(s.info.DNSPort)
 	}
 
 	runtimes := s.xrayService.Runtimes()
-	listed := make(map[string]bool)
-	if infos, err := s.xrayService.ListInfo(); err == nil {
-		for name, info := range infos {
-			listed[name] = true
-			rt := runtimes[name]
-			resp.Chains = append(resp.Chains, &grpcpb.ChainStatus{
-				Name:          name,
-				Type:          info.Type,
-				Host:          info.Host,
-				Port:          int32(info.Port),
-				InboundPort:   int32(info.InboundPort),
-				AutoRun:       info.AutoRun,
-				Running:       rt.Running,
-				Restarts:      int32(rt.Restarts),
-				UptimeSeconds: int64(rt.Uptime.Seconds()),
-				LastExit:      rt.LastExit,
-			})
-		}
+	infos, err := s.xrayService.ListInfo()
+	if err != nil {
+		logx.Warnf("list Xray configs for status: %v", err)
+	}
+	for name, info := range infos {
+		rt := runtimes[name]
+		resp.Chains = append(resp.Chains, &grpcpb.ChainStatus{
+			Name:          name,
+			Type:          info.Type,
+			Host:          info.Host,
+			Port:          int32(info.Port),
+			InboundPort:   int32(info.InboundPort),
+			AutoRun:       info.AutoRun,
+			Running:       rt.Running,
+			Restarts:      int32(rt.Restarts),
+			UptimeSeconds: int64(rt.Uptime.Seconds()),
+			LastExit:      rt.LastExit,
+		})
 	}
 
 	for name, rt := range runtimes {
-		if listed[name] {
+		if _, ok := infos[name]; ok {
 			continue
 		}
 		resp.Chains = append(resp.Chains, &grpcpb.ChainStatus{
@@ -53,8 +58,9 @@ func (s *VpnerServer) Status(_ context.Context, _ *grpcpb.Empty) (*grpcpb.Status
 		})
 	}
 
-	for _, g := range s.unblock.Groups() {
-		resp.UnblockRuleCount += int32(len(g.Rules))
+	sort.Slice(resp.Chains, func(i, j int) bool { return resp.Chains[i].Name < resp.Chains[j].Name })
+	for _, g := range s.unblock.GroupCounts() {
+		resp.UnblockRuleCount += int32(g.Count)
 	}
 
 	var ms runtime.MemStats
@@ -98,7 +104,7 @@ func (s *VpnerServer) Status(_ context.Context, _ *grpcpb.Empty) (*grpcpb.Status
 	if s.ipsetCounts != nil {
 		resp.IpsetEntriesV4, resp.IpsetEntriesV6 = s.ipsetCounts()
 	}
-	resp.DefaultRoute = s.defaultRouteStatus()
+	resp.DefaultRoute = s.defaultRouteStatus(runtimes)
 
 	return resp, nil
 }

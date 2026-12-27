@@ -3,7 +3,6 @@ package rpc
 import (
 	"context"
 	"fmt"
-	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -46,14 +45,24 @@ type syncReport struct {
 	ipsAdded        int
 	failures        int
 	errors          []string
+	omitted         int
 }
 
-const syncResolveWorkers = 8
+const (
+	syncResolveWorkers = 8
+	maxSyncErrors      = 5
+)
+
+func (r *syncReport) addError(format string, args ...any) {
+	if len(r.errors) == maxSyncErrors {
+		r.omitted++
+		return
+	}
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
 
 func (s *VpnerServer) SyncRules(ctx context.Context, _ *grpcpb.Empty) (*grpcpb.GenericResponse, error) {
 	report := s.resyncRules(ctx)
-	debug.FreeOSMemory()
-
 	msg := fmt.Sprintf(
 		"Synced %d static entries; resolved %d/%d domains, added %d IPs",
 		report.staticEntries, report.domainsResolved, report.domainsTotal, report.ipsAdded,
@@ -62,25 +71,19 @@ func (s *VpnerServer) SyncRules(ctx context.Context, _ *grpcpb.Empty) (*grpcpb.G
 		msg += fmt.Sprintf(" (%d failures)", report.failures)
 	}
 	if len(report.errors) > 0 {
-		limit := len(report.errors)
-		if limit > 5 {
-			limit = 5
-		}
-		msg += ": " + strings.Join(report.errors[:limit], "; ")
-		if len(report.errors) > limit {
-			msg += fmt.Sprintf("; and %d more", len(report.errors)-limit)
+		msg += ": " + strings.Join(report.errors, "; ")
+		if report.omitted > 0 {
+			msg += fmt.Sprintf("; and %d more", report.omitted)
 		}
 	}
 	return successGeneric(msg), nil
 }
 
 func (s *VpnerServer) resyncRules(ctx context.Context) syncReport {
-	var rep syncReport
-
 	n, err := s.unblock.ResyncStaticEntries()
-	rep.staticEntries = n
+	rep := syncReport{staticEntries: n}
 	if err != nil {
-		rep.errors = append(rep.errors, fmt.Sprintf("static entries: %v", err))
+		rep.addError("static entries: %v", err)
 	}
 
 	hosts := s.resolvableHosts()
@@ -89,62 +92,45 @@ func (s *VpnerServer) resyncRules(ctx context.Context) syncReport {
 		return rep
 	}
 
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		jobs = make(chan string)
-	)
-	worker := func() {
-		defer wg.Done()
-		defer logx.Recover("resync worker")
-		for host := range jobs {
-			ips, err := s.upstream.Resolve(ctx, host, s.iptables.IPv6Enabled())
-			if err != nil {
+	// Workers claim the next host directly. There is no separate sender
+	// to strand on cancellation or when a worker unexpectedly exits.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ipv6 := s.iptables.IPv6Enabled()
+	for range min(syncResolveWorkers, len(hosts)) {
+		wg.Go(func() {
+			defer logx.Recover("resync worker")
+			for ctx.Err() == nil {
 				mu.Lock()
-				rep.failures++
-				rep.errors = append(rep.errors, fmt.Sprintf("%s: %v", host, err))
+				if len(hosts) == 0 {
+					mu.Unlock()
+					return
+				}
+				host := hosts[0]
+				hosts = hosts[1:]
 				mu.Unlock()
-				continue
-			}
-			if len(ips) == 0 {
-				continue
-			}
-			if err := s.ipRules.ResyncAnswers(host, ips); err != nil {
+
+				ips, err := s.upstream.Resolve(ctx, host, ipv6)
+				if err == nil && len(ips) > 0 {
+					if addErr := s.ipRules.ResyncAnswers(host, ips); addErr != nil {
+						err = fmt.Errorf("add: %w", addErr)
+					}
+				}
 				mu.Lock()
-				rep.failures++
-				rep.errors = append(rep.errors, fmt.Sprintf("%s add: %v", host, err))
+				if err != nil {
+					rep.failures++
+					rep.addError("%s: %v", host, err)
+				} else if len(ips) > 0 {
+					rep.domainsResolved++
+					rep.ipsAdded += len(ips)
+				}
 				mu.Unlock()
-				continue
 			}
-			mu.Lock()
-			rep.domainsResolved++
-			rep.ipsAdded += len(ips)
-			mu.Unlock()
-		}
+		})
 	}
-
-	workers := syncResolveWorkers
-	if workers > len(hosts) {
-		workers = len(hosts)
-	}
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go worker()
-	}
-
-feed:
-	for _, host := range hosts {
-		select {
-		case <-ctx.Done():
-			break feed
-		case jobs <- host:
-		}
-	}
-	close(jobs)
 	wg.Wait()
-
 	if err := ctx.Err(); err != nil {
-		rep.errors = append(rep.errors, fmt.Sprintf("sync interrupted: %v", err))
+		rep.addError("sync interrupted: %v", err)
 	}
 	return rep
 }

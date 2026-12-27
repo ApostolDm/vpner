@@ -4,10 +4,10 @@ import (
 	"sync"
 	"time"
 
-	firewall "github.com/ApostolDmitry/vpner/internal/firewall"
+	"github.com/ApostolDmitry/vpner/internal/firewall"
 	grpcpb "github.com/ApostolDmitry/vpner/internal/grpc"
-	netif "github.com/ApostolDmitry/vpner/internal/netif"
-	proxysvc "github.com/ApostolDmitry/vpner/internal/proxysvc"
+	"github.com/ApostolDmitry/vpner/internal/netif"
+	"github.com/ApostolDmitry/vpner/internal/proxysvc"
 	"github.com/ApostolDmitry/vpner/internal/resolver"
 )
 
@@ -40,10 +40,12 @@ type VpnerServer struct {
 	ifManager   *netif.Manager
 	xrayService *proxysvc.Service
 	iptables    *firewall.IptablesManager
-	markMu      sync.Mutex
-	xrayMu      sync.Mutex
-	routeMu     sync.Mutex
+
+	// Keep target selection, rule changes and target deletion in one
+	// transaction. Always acquire routeOpMu before xrayMu or routeMu.
 	routeOpMu   sync.Mutex
+	xrayMu      sync.Mutex // Xray lifecycle and application of its routes
+	routeMu     sync.Mutex // short-lived lock for the current route snapshot
 	route       defaultRoute
 	routeFile   string
 	info        StatusInfo
