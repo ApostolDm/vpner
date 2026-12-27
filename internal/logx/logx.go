@@ -1,6 +1,7 @@
 package logx
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"log"
@@ -33,6 +34,9 @@ var (
 )
 
 func recordEvent(l Level, msg string) {
+	// Child process output may be arbitrary bytes. A single invalid UTF-8
+	// string would make the entire protobuf Status response unencodable.
+	msg = strings.ToValidUTF8(msg, "�")
 	eventsMu.Lock()
 	events[eventsPos] = Event{UnixMs: time.Now().UnixMilli(), Level: LevelTag(l), Message: msg}
 	eventsPos = (eventsPos + 1) % eventRingCap
@@ -111,19 +115,19 @@ func Errorf(format string, a ...any) { emit(LevelError, format, a...) }
 
 func emit(l Level, format string, a ...any) {
 	mu.RLock()
-	defer mu.RUnlock()
+	enabled, sink := l <= level, out
+	mu.RUnlock()
 	notable := l <= LevelWarn
-	if l > level && !notable {
+	if !enabled && !notable {
 		return
 	}
 	msg := message(format, a...)
 	if notable {
 		recordEvent(l, msg)
 	}
-	if l > level {
-		return
+	if enabled {
+		sink.Log(l, msg)
 	}
-	out.Log(l, msg)
 }
 
 func message(format string, a ...any) string {
@@ -162,27 +166,38 @@ type streamWriter struct {
 	mu           sync.Mutex
 	prefix       string
 	defaultLevel Level
-	buf          strings.Builder
+	buf          []byte
+	truncated    bool
 }
+
+// A subprocess can write indefinitely without a newline. Keep only the
+// beginning of each oversized line, including its severity and timestamp.
+const maxStreamLine = 16 << 10
 
 func (w *streamWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.buf.Write(p)
-	data := w.buf.String()
-	w.buf.Reset()
-
-	lines := strings.Split(data, "\n")
-	last := len(lines) - 1
-	for i, line := range lines {
-		if i == last && !strings.HasSuffix(data, "\n") {
-			w.buf.WriteString(line)
-			continue
+	n := len(p)
+	for len(p) > 0 {
+		fragment, rest, complete := bytes.Cut(p, []byte{'\n'})
+		if remaining := maxStreamLine - len(w.buf); len(fragment) > remaining {
+			fragment = fragment[:remaining]
+			w.truncated = true
 		}
-		w.logLine(line)
+		w.buf = append(w.buf, fragment...)
+		if complete {
+			line := string(w.buf)
+			if w.truncated {
+				line = strings.ToValidUTF8(line, "�") + " [truncated]"
+			}
+			w.logLine(line)
+			w.buf = w.buf[:0]
+			w.truncated = false
+		}
+		p = rest
 	}
-	return len(p), nil
+	return n, nil
 }
 
 func (w *streamWriter) logLine(line string) {
@@ -200,6 +215,9 @@ func (w *streamWriter) logLine(line string) {
 		l = LevelWarn
 	case strings.Contains(line, "[Error]"):
 		l = LevelError
+	}
+	if l == LevelDebug && !DebugEnabled() {
+		return
 	}
 	if w.prefix != "" {
 		line = "[" + w.prefix + "] " + line
