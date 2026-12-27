@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -106,28 +104,15 @@ type keepaliveEntry struct {
 }
 
 func scanSaveEntries(r io.Reader, name string, fn func(keepaliveEntry)) error {
-	scanner := bufio.NewScanner(r)
-	prefix := "add " + name + " "
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, prefix) {
-			continue
-		}
-		parts := strings.Fields(line)
-		if len(parts) < 3 {
-			continue
-		}
-		timeout, ok := parseTimeoutValue(line)
+	return scanSetRows(r, name, "", func(row []byte) {
+		timeout, ok := parseTimeoutValue(row)
 		if !ok {
-			continue
+			return
 		}
-		fn(keepaliveEntry{
-			Entry:   parts[2],
-			Timeout: timeout,
-			Comment: parseCommentFromLine(line),
-		})
-	}
-	return scanner.Err()
+		line := string(row)
+		ip, _, _ := strings.Cut(line, " ")
+		fn(keepaliveEntry{Entry: ip, Timeout: timeout, Comment: parseCommentFromLine(line)})
+	})
 }
 
 func (k *KeepaliveSweeper) isCandidate(entry keepaliveEntry) (string, bool) {
@@ -141,30 +126,31 @@ func (k *KeepaliveSweeper) isCandidate(entry keepaliveEntry) (string, bool) {
 	if ip == nil {
 		return "", false
 	}
-	if !strings.HasPrefix(entry.Comment, ipsetCommentPrefix) || !safeKeepaliveComment(entry.Comment) {
+	if !managedRuleComment(entry.Comment) || !safeIPSetComment(entry.Comment) {
 		return "", false
 	}
 	return ip.String(), true
 }
 
-func safeKeepaliveComment(comment string) bool {
-	return !strings.ContainsAny(comment, "\"\\\n")
-}
-
-func conntrackActive(r io.Reader, want map[string]keepaliveEntry) []keepaliveEntry {
+func conntrackActive(r io.Reader, want map[string]keepaliveEntry) ([]keepaliveEntry, error) {
 	var active []keepaliveEntry
 	scanner := bufio.NewScanner(r)
-	for scanner.Scan() && len(want) > 0 {
-		line := scanner.Text()
-		idx := strings.Index(line, "dst=")
-		if idx < 0 {
+	for len(want) > 0 && scanner.Scan() {
+		_, rest, ok := bytes.Cut(scanner.Bytes(), []byte("dst="))
+		if !ok {
 			continue
 		}
-		value := line[idx+4:]
-		if end := strings.IndexByte(value, ' '); end >= 0 {
-			value = value[:end]
+		dst, _, _ := bytes.Cut(rest, []byte(" "))
+		// IPv4 is already canonical. Avoid copying and parsing every flow.
+		if entry, ok := want[string(dst)]; ok {
+			active = append(active, entry)
+			delete(want, string(dst))
+			continue
 		}
-		ip := net.ParseIP(value)
+		if !bytes.Contains(dst, []byte(":")) {
+			continue
+		}
+		ip := net.ParseIP(string(dst))
 		if ip == nil {
 			continue
 		}
@@ -174,7 +160,7 @@ func conntrackActive(r io.Reader, want map[string]keepaliveEntry) []keepaliveEnt
 			delete(want, key)
 		}
 	}
-	return active
+	return active, scanner.Err()
 }
 
 func openConntrack() (*os.File, bool, error) {
@@ -195,12 +181,12 @@ func openConntrack() (*os.File, bool, error) {
 }
 
 func managedSetNames() ([]string, error) {
-	out, err := exec.Command(ipsetPath, "list", "-n").CombinedOutput()
+	sets, err := listIPSetNames()
 	if err != nil {
-		return nil, fmt.Errorf("ipset list -n: %v (%s)", err, strings.TrimSpace(string(out)))
+		return nil, err
 	}
 	var names []string
-	for _, name := range strings.Fields(string(out)) {
+	for _, name := range sets {
 		if strings.HasPrefix(name, defaultTag+"-") && name != "vpner-direct" && name != "vpner-direct-6" {
 			names = append(names, name)
 		}
@@ -209,7 +195,8 @@ func managedSetNames() ([]string, error) {
 }
 
 func buildKeepaliveScript(name string, entries []keepaliveEntry, timeout int, legacy bool) string {
-	var buf bytes.Buffer
+	var buf strings.Builder
+	seconds := strconv.Itoa(timeout)
 	for _, entry := range entries {
 		if legacy {
 			buf.WriteString("del ")
@@ -218,30 +205,9 @@ func buildKeepaliveScript(name string, entries []keepaliveEntry, timeout int, le
 			buf.WriteString(entry.Entry)
 			buf.WriteByte('\n')
 		}
-		buf.WriteString("add ")
-		buf.WriteString(name)
-		buf.WriteByte(' ')
-		buf.WriteString(entry.Entry)
-		buf.WriteString(" timeout ")
-		buf.WriteString(strconv.Itoa(timeout))
-		if entry.Comment != "" {
-			buf.WriteString(" comment \"")
-			buf.WriteString(entry.Comment)
-			buf.WriteString("\"")
-		}
-		buf.WriteByte('\n')
+		appendSetAdd(&buf, name, entry.Entry, seconds, entry.Comment)
 	}
 	return buf.String()
-}
-
-func (k *KeepaliveSweeper) refreshEntries(name string, entries []keepaliveEntry) error {
-	script := buildKeepaliveScript(name, entries, k.entryTimeout, k.legacyAdd)
-	cmd := exec.Command(ipsetPath, "-exist", "restore")
-	cmd.Stdin = strings.NewReader(script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("restore: %v (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 func (k *KeepaliveSweeper) SweepOnce() bool {
@@ -262,30 +228,18 @@ func (k *KeepaliveSweeper) SweepOnce() bool {
 }
 
 func (k *KeepaliveSweeper) collectCandidates(name string) (map[string]keepaliveEntry, error) {
-	cmd := exec.Command(ipsetPath, "save", name)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
 	want := make(map[string]keepaliveEntry)
-	scanErr := scanSaveEntries(stdout, name, func(entry keepaliveEntry) {
-		if key, ok := k.isCandidate(entry); ok {
-			want[key] = entry
-		}
+	err := readSet(name, func(r io.Reader) error {
+		return scanSaveEntries(r, name, func(entry keepaliveEntry) {
+			if key, ok := k.isCandidate(entry); ok {
+				want[key] = entry
+			}
+		})
 	})
-	if err := cmd.Wait(); err != nil {
-		return nil, err
-	}
-	return want, scanErr
+	return want, err
 }
 
 func (k *KeepaliveSweeper) sweepSet(name string) bool {
-	if !ipsetPresent(name) {
-		return true
-	}
 	want, err := k.collectCandidates(name)
 	if err != nil {
 		logx.Debugf("keepalive: save %s: %v", name, err)
@@ -308,8 +262,12 @@ func (k *KeepaliveSweeper) sweepSet(name string) bool {
 		return true
 	}
 	k.conntrackMisses = 0
-	active := conntrackActive(bufio.NewReader(file), want)
+	active, err := conntrackActive(file, want)
 	file.Close()
+	if err != nil {
+		logx.Warnf("keepalive: scanning conntrack failed: %v", err)
+		return true
+	}
 	if len(active) == 0 {
 		return true
 	}
@@ -321,9 +279,6 @@ func (k *KeepaliveSweeper) refreshActive(name string, active []keepaliveEntry) {
 	unlock := k.registry.LockSet(name)
 	defer unlock()
 
-	if !ipsetPresent(name) {
-		return
-	}
 	current, err := k.collectCandidates(name)
 	if err != nil {
 		logx.Debugf("keepalive: re-read %s: %v", name, err)
@@ -333,7 +288,7 @@ func (k *KeepaliveSweeper) refreshActive(name string, active []keepaliveEntry) {
 	if len(entries) == 0 {
 		return
 	}
-	if err := k.refreshEntries(name, entries); err != nil {
+	if err := restoreEntries(buildKeepaliveScript(name, entries, k.entryTimeout, k.legacyAdd)); err != nil {
 		logx.Warnf("keepalive: refresh %s: %v", name, err)
 		return
 	}

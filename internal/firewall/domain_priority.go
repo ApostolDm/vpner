@@ -42,10 +42,8 @@ func (i *IptablesManager) syncDomainLists(names []string) error {
 		}
 		fmt.Fprintf(&script, "swap %s %s\ndestroy %s\n", tmp, list, tmp)
 	}
-	cmd := exec.Command(ipsetPath, "-exist", "restore")
-	cmd.Stdin = strings.NewReader(script.String())
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("install domain priority (ipset list:set): %w (%s)", err, strings.TrimSpace(string(out)))
+	if err := restoreEntries(script.String()); err != nil {
+		return fmt.Errorf("install domain priority (ipset list:set): %w", err)
 	}
 	return nil
 }
@@ -111,26 +109,44 @@ func (m *IpRuleManager) ReconcileDNS(groups []RuleGroup) error {
 				return err
 			}
 			var stale []string
-			moved := make(map[DNSPolicy][]string)
+			retag := make(map[DNSPolicy][]string)
 			for _, e := range entries {
 				if e.Comment == "" {
 					stale = append(stale, e.Entry)
 					continue
 				}
-				_, domain, ok := strings.Cut(e.Comment, ipsetCommentDomainPart)
-				if !ok || !strings.HasPrefix(e.Comment, ipsetCommentPrefix) {
-					continue
+				domain, compact := compactRuleDomain(e.Comment)
+				var rule string
+				if !compact {
+					tagged, ok := strings.CutPrefix(e.Comment, ipsetCommentPrefix)
+					if !ok {
+						continue
+					}
+					rule, domain, ok = strings.Cut(tagged, ipsetCommentDomainPart)
+					if !ok {
+						continue
+					}
 				}
 				p := m.Policy(domain)
 				if p.TrackIPs && !p.direct {
-					if p.vpnType == group.TypeName && p.chain == group.ChainName {
+					sameSet := p.vpnType == group.TypeName && p.chain == group.ChainName
+					// A wildcard may have replaced an exact name in the same
+					// chain. Keep the address but update its owner so deleting
+					// the new rule will also remove this cached answer.
+					retagged := rule != p.rule || domain != p.Domain
+					if compact {
+						retagged = kernelRuleComment(buildRuleComment(p.rule, p.Domain), p.Domain) != e.Comment
+					}
+					if !sameSet || retagged {
+						retag[p] = append(retag[p], e.Entry)
+					}
+					if sameSet {
 						continue
 					}
-					moved[p] = append(moved[p], e.Entry)
 				}
 				stale = append(stale, e.Entry)
 			}
-			for p, ips := range moved {
+			for p, ips := range retag {
 				if _, err := m.fastAdd(p.vpnType, p.chain, p.rule, p.Domain, ips, v6, true); err != nil {
 					return err
 				}

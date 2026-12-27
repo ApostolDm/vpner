@@ -1,6 +1,7 @@
 package firewall
 
 import (
+	"net"
 	"sync"
 	"testing"
 )
@@ -49,5 +50,23 @@ func TestDropAAAAFollowsDefaultRoute(t *testing.T) {
 	v6.SetDefaultRoute(true)
 	if v6.Policy("other.example").DropAAAA {
 		t.Fatal("AAAA must never be dropped when ipv6 routing is enabled")
+	}
+}
+
+func TestFilterIPsRejectsInvalidAddresses(t *testing.T) {
+	ips := []net.IP{nil, {}, {255}, net.ParseIP("::ffff:192.0.2.1"), net.ParseIP("2001:db8::1")}
+	for ipv6, want := range map[bool]string{false: "192.0.2.1", true: "2001:db8::1"} {
+		if got := filterIPs(ips, ipv6); len(got) != 1 || got[0] != want {
+			t.Errorf("ipv6=%v, got %v", ipv6, got)
+		}
+	}
+}
+
+func TestManagerOwnsExclusions(t *testing.T) {
+	exclude := []string{"*.example.org"}
+	m := NewIpRuleManager(stubMatcher{}, RuleRuntimeOptions{Exclude: exclude}, nil)
+	exclude[0] = "*.example.net"
+	if !m.Policy("www.example.org").direct || m.Policy("www.example.net").direct {
+		t.Fatal("external mutation changed active policy")
 	}
 }

@@ -129,7 +129,10 @@ func TestConntrackActive(t *testing.T) {
 		"203.0.113.7":            {Entry: "203.0.113.7", Timeout: 10},
 		"5.5.5.5":                {Entry: "5.5.5.5", Timeout: 10},
 	}
-	active := conntrackActive(strings.NewReader(data), want)
+	active, err := conntrackActive(strings.NewReader(data), want)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	got := map[string]bool{}
 	for _, e := range active {
@@ -218,5 +221,54 @@ func TestNewKeepaliveSweeperDisabled(t *testing.T) {
 	}
 	if s := NewKeepaliveSweeper(nil, KeepaliveOptions{EntryTimeout: 3600, Enabled: true}); s != nil {
 		t.Fatal("nil registry must disable the sweeper")
+	}
+}
+
+func TestSetReplacementPreservesCommentsAndFamily(t *testing.T) {
+	dump := `create old hash:net comment
+add old 203.0.113.1 timeout 0 comment "site timeout 15"
+add old-extra 192.0.2.1 timeout 7
+add old 203.0.113.2 timeout 55
+`
+	for _, tc := range []struct {
+		withTimeout bool
+		want        string
+	}{
+		{false, "add tmp 203.0.113.1 comment \"site timeout 15\"\nadd tmp 203.0.113.2\n"},
+		{true, "add tmp 203.0.113.1 timeout 0 comment \"site timeout 15\"\nadd tmp 203.0.113.2 timeout 55\n"},
+	} {
+		got, err := buildReplacementScript(strings.NewReader(dump), "old", "tmp", tc.withTimeout)
+		if err != nil || got != tc.want {
+			t.Fatalf("withTimeout=%v: %q, err=%v", tc.withTimeout, got, err)
+		}
+	}
+}
+
+func TestScannersRejectPartialResults(t *testing.T) {
+	bad := strings.Repeat("x", 70000)
+	if script, err := buildReplacementScript(strings.NewReader("add old 1.2.3.4\n"+bad), "old", "tmp", true); err == nil || script != "" {
+		t.Fatalf("partial replacement: %q, err=%v", script, err)
+	}
+	if _, err := conntrackActive(strings.NewReader(bad), map[string]keepaliveEntry{"1.2.3.4": {}}); err == nil {
+		t.Fatal("ignored scanner error")
+	}
+}
+
+func TestParseTimeoutValue(t *testing.T) {
+	for _, tc := range []struct {
+		line  string
+		value int
+		ok    bool
+	}{
+		{`1.2.3.4 comment "old timeout 15"`, 0, false},
+		{`1.2.3.4 timeout 0 comment "old timeout 15"`, 0, true},
+		{"1.2.3.4 timeout nope", 0, false},
+		{"Header: family inet comment timeout 1234", 1234, true},
+		{"Header: family inet timeout\t900 comment", 900, true},
+	} {
+		n, ok := parseTimeoutValue([]byte(tc.line))
+		if ok != tc.ok || n != tc.value {
+			t.Errorf("%q => %d,%v", tc.line, n, ok)
+		}
 	}
 }

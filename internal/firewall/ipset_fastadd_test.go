@@ -6,6 +6,30 @@ import (
 	"time"
 )
 
+func TestRuleCommentSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	domain := strings.Repeat("a", 59) + "." + strings.Repeat("b", 58)
+	full := buildRuleComment(domain, domain)
+	if len(full) != 255 || kernelRuleComment(full, domain) != full {
+		t.Fatal("a 255-byte tag should keep its original format")
+	}
+	domain += "b"
+	comment := kernelRuleComment(buildRuleComment(domain, domain), domain)
+	if comment != "v|"+domain {
+		t.Fatalf("unexpected compact tag %q", comment)
+	}
+	sweeper := KeepaliveSweeper{threshold: 600}
+	entry := keepaliveEntry{Entry: "203.0.113.1", Timeout: 30, Comment: comment}
+	if _, ok := sweeper.isCandidate(entry); !ok {
+		t.Fatal("keepalive ignored a compact DNS tag")
+	}
+	entry.Comment = "v|foreign"
+	if _, ok := sweeper.isCandidate(entry); ok {
+		t.Fatal("keepalive claimed a foreign comment")
+	}
+}
+
 func TestBuildBulkAddScriptWithTimeout(t *testing.T) {
 	t.Parallel()
 

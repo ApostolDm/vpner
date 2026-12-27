@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sort"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -16,6 +16,8 @@ import (
 const (
 	ipsetCommentPrefix     = "vpner|rule="
 	ipsetCommentDomainPart = "|domain="
+	ipsetCompactPrefix     = "v|"
+	maxIPSetComment        = 255
 )
 
 type DomainRuleMatcher interface {
@@ -54,6 +56,7 @@ const (
 func NewIpRuleManager(matcher DomainRuleMatcher, opts RuleRuntimeOptions, registry *IPSetRegistry) *IpRuleManager {
 	if registry == nil {
 		registry = NewIPSetRegistry()
+		registry.SetEntryTimeout(opts.IPSetEntryTimeout)
 	}
 	entryTimeout := opts.IPSetEntryTimeout
 	if entryTimeout < 0 {
@@ -68,7 +71,7 @@ func NewIpRuleManager(matcher DomainRuleMatcher, opts RuleRuntimeOptions, regist
 	}
 	return &IpRuleManager{
 		killSwitch:        opts.KillSwitch,
-		exclude:           opts.Exclude,
+		exclude:           slices.Clone(opts.Exclude),
 		matcher:           matcher,
 		registry:          registry,
 		ipv6Enabled:       opts.IPv6Enabled,
@@ -130,6 +133,17 @@ func (m *IpRuleManager) prepare(p DNSPolicy, ips []net.IP, force bool) (bool, er
 	if p.direct {
 		return false, m.prepareDirect(p.Domain, ips, force)
 	}
+	// A policy can outlive its rule. Recheck the owner under the same
+	// read lock used for static resync and hold it through the kernel
+	// update. Both edits and DNS take the rules lock before the set lock.
+	if rules, ok := m.matcher.(*UnblockManager); ok {
+		rules.mu.RLock()
+		defer rules.mu.RUnlock()
+		p.vpnType, p.chain, p.rule, p.TrackIPs = rules.index.matchDomain(p.Domain)
+		if !p.TrackIPs {
+			return false, nil
+		}
+	}
 	vpnType, chainName, rule, domain := p.vpnType, p.chain, p.rule, p.Domain
 	m.kickLegacySweeps(vpnType, chainName)
 	var needsSync bool
@@ -157,8 +171,8 @@ func (m *IpRuleManager) fastAdd(vpnType, chainName, rule, domain string, resolve
 		return false, fmt.Errorf("failed to get ipset name for %q: %w", domain, err)
 	}
 
-	comment := buildRuleComment(rule, domain)
-	key := refreshKey(ipsetName, comment)
+	identity := buildRuleComment(rule, domain)
+	key := refreshKey(ipsetName, identity)
 	fingerprint := ipsFingerprint(resolved)
 	window := m.refreshWindow()
 	legacy := m.entryTimeout <= 0
@@ -183,7 +197,7 @@ func (m *IpRuleManager) fastAdd(vpnType, chainName, rule, domain string, resolve
 			logx.Infof("ipset add: set=%s entry=%s reason=answer domain=%s rule=%s timeout=%d", ipsetName, ip, domain, rule, m.entryTimeout)
 		}
 	}
-	if err := set.BulkAddComment(resolved, comment, m.entryTimeout); err != nil {
+	if err := set.BulkAddComment(resolved, kernelRuleComment(identity, domain), m.entryTimeout); err != nil {
 		return false, err
 	}
 	m.registry.MarkRefreshed(key, fingerprint, window)
@@ -232,7 +246,7 @@ func ipsFingerprint(resolved []string) string {
 		return resolved[0]
 	}
 	// filterIPs owns this slice. Sorting it leaves the DNS answer untouched.
-	sort.Strings(resolved)
+	slices.Sort(resolved)
 	return strings.Join(resolved, ",")
 }
 
@@ -285,7 +299,7 @@ func (m *IpRuleManager) sweepLegacyEntries(ipsetName string) error {
 	}
 	var legacy []string
 	for _, entry := range entries {
-		if entry.Comment == "" || strings.HasPrefix(entry.Comment, ipsetCommentPrefix) {
+		if entry.Comment == "" || managedRuleComment(entry.Comment) {
 			continue
 		}
 		legacy = append(legacy, entry.Entry)
@@ -298,12 +312,19 @@ func (m *IpRuleManager) sweepLegacyEntries(ipsetName string) error {
 	return removeEntries(ipsetName, legacy)
 }
 
-func cleanupDomainEntries(registry *IPSetRegistry, vpnType, chainName string, patterns []string, ipv6Enabled bool, debug bool) error {
+func cleanupDomainEntries(registry *IPSetRegistry, previous *ruleIndex, vpnType, chainName string, patterns []string, ipv6Enabled bool, debug bool) error {
 	rules := make(map[string]bool, len(patterns))
 	for _, pattern := range patterns {
 		rules[pattern] = true
 	}
 	match := func(comment string) bool {
+		if domain, compact := compactRuleDomain(comment); compact {
+			// A hand-edited file can contain overlapping rules. Resolve the
+			// actual owner as it was immediately before this deletion.
+			typ, chain, rule, ok := previous.matchDomain(domain)
+			return ok && typ == vpnType && chain == chainName && rules[rule] &&
+				kernelRuleComment(buildRuleComment(rule, domain), domain) == comment
+		}
 		if tagged, ok := strings.CutPrefix(comment, ipsetCommentPrefix); ok {
 			rule, _, ok := strings.Cut(tagged, ipsetCommentDomainPart)
 			return ok && rules[rule]
@@ -341,6 +362,29 @@ func buildRuleComment(rule, domain string) string {
 	return ipsetCommentPrefix + rule + ipsetCommentDomainPart + domain
 }
 
+// ipset accepts at most 255 bytes. A DNS name can occupy 253 bytes by
+// itself. Keep full identities for refresh and stale keys so deleting a
+// rule still invalidates all its pending jobs, even with a compact tag.
+func kernelRuleComment(identity, domain string) string {
+	if len(identity) > maxIPSetComment {
+		return ipsetCompactPrefix + domain
+	}
+	return identity
+}
+
+func compactRuleDomain(comment string) (string, bool) {
+	domain, ok := strings.CutPrefix(comment, ipsetCompactPrefix)
+	// A matching rule is at most two bytes longer than its domain
+	// ("*.example" also matches "example"). Short tags can't be ours.
+	const overhead = len(ipsetCommentPrefix) + len(ipsetCommentDomainPart) + 2
+	return domain, ok && len(comment) <= maxIPSetComment && 2*len(domain)+overhead > maxIPSetComment
+}
+
+func managedRuleComment(comment string) bool {
+	_, compact := compactRuleDomain(comment)
+	return strings.HasPrefix(comment, ipsetCommentPrefix) || compact
+}
+
 func ruleCommentPrefix(rule string) string {
 	return ipsetCommentPrefix + rule + ipsetCommentDomainPart
 }
@@ -372,8 +416,8 @@ func (m *IpRuleManager) syncResolvedIPs(vpnType, chainName, rule, domain string,
 	unlock := m.registry.LockSet(ipsetName)
 	defer unlock()
 
-	comment := buildRuleComment(rule, domain)
-	key := refreshKey(ipsetName, comment)
+	identity := buildRuleComment(rule, domain)
+	key := refreshKey(ipsetName, identity)
 	fp := ipsFingerprint(resolved)
 	// A later reply may have installed a different set while this job was
 	// waiting for the lock. Never let an old job delete newer addresses.
@@ -389,6 +433,7 @@ func (m *IpRuleManager) syncResolvedIPs(vpnType, chainName, rule, domain string,
 		return fmt.Errorf("failed to list ipset entries for %q: %w", domain, err)
 	}
 	var existing, legacy []string
+	comment := kernelRuleComment(identity, domain)
 	for _, entry := range entries {
 		if entry.Comment != comment && entry.Comment != domain {
 			continue
@@ -435,7 +480,7 @@ func (m *IpRuleManager) syncResolvedIPs(vpnType, chainName, rule, domain string,
 	}
 
 	var expired []string
-	staleKey := buildStaleKey(ipsetName, comment)
+	staleKey := buildStaleKey(ipsetName, identity)
 	pending := false
 	if m.ipsetStaleQueries > 0 {
 		stale := m.registry.CollectStaleEntries(staleKey, existing, resolvedSet, m.ipsetStaleQueries)
@@ -496,11 +541,15 @@ func removeMatchingEntries(registry *IPSetRegistry, name string, debug bool, mat
 }
 
 func filterIPs(ips []net.IP, ipv6 bool) []string {
-	out := make([]string, 0, len(ips))
+	var out []string
 	for _, ip := range ips {
-		if ip != nil && (ip.To4() == nil) == ipv6 {
-			out = append(out, ip.String())
+		if ip.To16() == nil || (ip.To4() == nil) != ipv6 {
+			continue
 		}
+		if out == nil {
+			out = make([]string, 0, len(ips))
+		}
+		out = append(out, ip.String())
 	}
 	return out
 }

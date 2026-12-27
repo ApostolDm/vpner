@@ -79,6 +79,17 @@ var initCheck = sync.OnceValue(func() error {
 	return nil
 })
 
+func listIPSetNames() ([]string, error) {
+	if err := initCheck(); err != nil {
+		return nil, err
+	}
+	out, err := exec.Command(ipsetPath, "list", "-n").Output()
+	if err != nil {
+		return nil, fmt.Errorf("ipset list -n: %w", err)
+	}
+	return strings.Fields(string(out)), nil
+}
+
 func ipsetPresent(name string) bool {
 	return exec.Command(ipsetPath, "-q", "-t", "list", name).Run() == nil
 }
@@ -94,17 +105,18 @@ func EnsureIPSet(name, family string, timeout int) (*IPSet, error) {
 	if ipsetPresent(name) {
 		return s, ensureSetProperties(name, s)
 	}
-	return s, createSet(name, s)
+	return s, createSet(name, s, true)
 }
 
-func createSet(name string, s *IPSet) error {
-	args := []string{
-		"-exist",
-		"create", name, "hash:net",
+func createSet(name string, s *IPSet, allowExisting bool) error {
+	var args []string
+	if allowExisting {
+		args = append(args, "-exist")
+	}
+	args = append(args, "create", name, "hash:net",
 		"family", s.Family,
 		"hashsize", strconv.Itoa(ipsetHashSize),
-		"maxelem", strconv.Itoa(ipsetMaxElem),
-	}
+		"maxelem", strconv.Itoa(ipsetMaxElem))
 	if s.Timeout > 0 {
 		args = append(args, "timeout", strconv.Itoa(s.Timeout))
 	}
@@ -133,25 +145,52 @@ func (s *IPSet) Add(entry string, timeout int) error {
 	return nil
 }
 
-func buildBulkAddScript(setName string, entries []string, comment string, timeout int, hasTimeout bool) string {
-	var buf bytes.Buffer
-	for _, entry := range entries {
-		buf.WriteString("add ")
-		buf.WriteString(setName)
-		buf.WriteByte(' ')
-		buf.WriteString(entry)
-		if hasTimeout {
-			buf.WriteString(" timeout ")
-			buf.WriteString(strconv.Itoa(timeout))
-		}
-		if comment != "" {
-			buf.WriteString(" comment \"")
-			buf.WriteString(comment)
-			buf.WriteByte('"')
-		}
-		buf.WriteByte('\n')
+func appendSetAdd(b *strings.Builder, setName, entry, timeout, comment string) {
+	b.WriteString("add ")
+	b.WriteString(setName)
+	b.WriteByte(' ')
+	b.WriteString(entry)
+	if timeout != "" {
+		b.WriteString(" timeout ")
+		b.WriteString(timeout)
 	}
-	return buf.String()
+	if comment != "" {
+		b.WriteString(" comment \"")
+		b.WriteString(comment)
+		b.WriteByte('"')
+	}
+	b.WriteByte('\n')
+}
+
+func buildBulkAddScript(setName string, entries []string, comment string, timeout int, hasTimeout bool) string {
+	var b strings.Builder
+	var seconds string
+	perEntry := len("add  \n") + len(setName)
+	if hasTimeout {
+		seconds = strconv.Itoa(timeout)
+		perEntry += len(" timeout ") + len(seconds)
+	}
+	if comment != "" {
+		perEntry += len(" comment \"\"") + len(comment)
+	}
+	size := perEntry * len(entries)
+	for _, entry := range entries {
+		size += len(entry)
+	}
+	b.Grow(size)
+	for _, entry := range entries {
+		appendSetAdd(&b, setName, entry, seconds, comment)
+	}
+	return b.String()
+}
+
+func restoreEntries(script string) error {
+	cmd := exec.Command(ipsetPath, "-exist", "restore")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("ipset restore: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func (s *IPSet) BulkAddComment(entries []string, comment string, timeout int) error {
@@ -161,16 +200,18 @@ func (s *IPSet) BulkAddComment(entries []string, comment string, timeout int) er
 	if err := initCheck(); err != nil {
 		return err
 	}
-	if !safeKeepaliveComment(comment) {
+	if !safeIPSetComment(comment) {
 		return fmt.Errorf("invalid characters in ipset comment")
 	}
 	script := buildBulkAddScript(s.Name, entries, comment, timeout, s.Timeout > 0)
-	cmd := exec.Command(ipsetPath, "-exist", "restore")
-	cmd.Stdin = strings.NewReader(script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to bulk add %d entries to %s: %v (%s)", len(entries), s.Name, err, out)
+	if err := restoreEntries(script); err != nil {
+		return fmt.Errorf("failed to bulk add %d entries to %s: %w", len(entries), s.Name, err)
 	}
 	return nil
+}
+
+func safeIPSetComment(comment string) bool {
+	return !strings.ContainsAny(comment, "\"\\\r\n\x00")
 }
 
 func destroyIPSet(name string) error {
@@ -243,7 +284,7 @@ func ensureSetProperties(name string, set *IPSet) error {
 	if err != nil {
 		return fmt.Errorf("failed to inspect ipset %s: %w", name, err)
 	}
-	timeoutValue, hasTimeout := parseTimeoutValue(headerLine)
+	timeoutValue, hasTimeout := parseTimeoutValue([]byte(headerLine))
 	hasComment := strings.Contains(headerLine, " comment")
 	needRecreate := false
 	if set.Timeout > 0 {
@@ -260,20 +301,7 @@ func ensureSetProperties(name string, set *IPSet) error {
 		return nil
 	}
 	logx.Infof("ipset %s missing required options; recreating", name)
-	data, err := exec.Command(ipsetPath, "save", name).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to dump ipset %s for recreate: %v (%s)", name, err, data)
-	}
-	entries := extractAddLines(data, name)
-	if set.Timeout <= 0 {
-		for i, line := range entries {
-			entries[i] = stripTimeoutOption(line)
-		}
-	}
-	if err := recreateIPSetWithSwap(name, set, entries); err != nil {
-		return err
-	}
-	return nil
+	return recreateIPSetWithSwap(name, set)
 }
 
 func findHeaderLine(data []byte) (string, error) {
@@ -290,85 +318,74 @@ func findHeaderLine(data []byte) (string, error) {
 	return "", fmt.Errorf("no Header line in ipset -t list output")
 }
 
-func extractAddLines(data []byte, name string) []string {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	var lines []string
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "add ") {
-			parts := strings.Fields(line)
-			if len(parts) > 1 && parts[1] == name {
-				lines = append(lines, line)
-			}
-		}
-	}
-	return lines
-}
-
 var timeoutOptionPattern = regexp.MustCompile(`\s+timeout\s+\d+`)
-var timeoutValuePattern = regexp.MustCompile(`\stimeout\s+(\d+)`)
 
-func stripTimeoutOption(line string) string {
-	return timeoutOptionPattern.ReplaceAllString(line, "")
+// Stop at the comment: a quoted description may itself contain "timeout 123".
+func parseTimeoutValue(line []byte) (int, bool) {
+	line, _, _ = bytes.Cut(line, []byte(` comment "`))
+	wantValue := false
+	for field := range bytes.FieldsSeq(line) {
+		if wantValue {
+			n, err := strconv.Atoi(string(field))
+			return n, err == nil && n >= 0
+		}
+		wantValue = string(field) == "timeout"
+	}
+	return 0, false
 }
 
-func parseTimeoutValue(line string) (int, bool) {
-	match := timeoutValuePattern.FindStringSubmatch(line)
-	if len(match) < 2 {
-		return 0, false
-	}
-	val, err := strconv.Atoi(match[1])
+func buildReplacementScript(r io.Reader, from, to string, withTimeout bool) (string, error) {
+	var b strings.Builder
+	err := scanSetRows(r, from, "", func(row []byte) {
+		b.WriteString("add ")
+		b.WriteString(to)
+		b.WriteByte(' ')
+		if !withTimeout {
+			opts, comment, ok := bytes.Cut(row, []byte(" comment "))
+			b.Write(timeoutOptionPattern.ReplaceAll(opts, nil))
+			if ok {
+				b.WriteString(" comment ")
+				b.Write(comment)
+			}
+		} else {
+			b.Write(row)
+		}
+		b.WriteByte('\n')
+	})
 	if err != nil {
-		return 0, false
+		return "", err
 	}
-	return val, true
+	return b.String(), nil
 }
 
-func recreateIPSetWithSwap(name string, set *IPSet, entries []string) error {
+func recreateIPSetWithSwap(name string, set *IPSet) error {
 	temp := tempSetName(name, "-tmp")
-	if err := createSet(temp, set); err != nil {
+	var script string
+	if err := readSet(name, func(r io.Reader) error {
+		var err error
+		script, err = buildReplacementScript(r, name, temp, set.Timeout > 0)
+		return err
+	}); err != nil {
 		return err
 	}
-
-	if len(entries) > 0 {
-		script := &bytes.Buffer{}
-		for _, line := range entries {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			line = replaceAddSetName(line, name, temp)
-			script.WriteString(line)
-			script.WriteByte('\n')
+	// A temporary name can already belong to a live chain or a stale
+	// migration. Never reuse, swap or destroy a set we did not create.
+	if err := createSet(temp, set, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err := destroyIPSet(temp); err != nil {
+			logx.Warnf("ipset: failed to destroy temp ipset %s: %v", temp, err)
 		}
+	}()
+	if script != "" {
 		cmd := exec.Command(ipsetPath, "restore")
-		cmd.Stdin = script
+		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			if derr := destroyIPSet(temp); derr != nil {
-				logx.Warnf("ipset: failed to destroy temp set %s after failed restore: %v", temp, derr)
-			}
-			return fmt.Errorf("failed to restore ipset %s: %v (%s)", temp, err, out)
+			return fmt.Errorf("failed to restore ipset %s: %w (%s)", temp, err, out)
 		}
 	}
-
-	if err := Swap(temp, name); err != nil {
-		if derr := destroyIPSet(temp); derr != nil {
-			logx.Warnf("ipset: failed to destroy temp set %s after failed swap: %v", temp, derr)
-		}
-		return err
-	}
-	if err := destroyIPSet(temp); err != nil {
-		logx.Warnf("ipset: failed to destroy temp ipset %s: %v", temp, err)
-	}
-	return nil
-}
-
-func replaceAddSetName(line, oldName, newName string) string {
-	prefix := "add " + oldName + " "
-	if strings.HasPrefix(line, prefix) {
-		return "add " + newName + " " + line[len(prefix):]
-	}
-	return line
+	return Swap(temp, name)
 }
 
 type ipsetEntry struct {
@@ -404,46 +421,72 @@ func parseCommentFromLine(line string) string {
 // Read incrementally: an ipset dump may contain tens of thousands of
 // unrelated entries. The optional domain is a cheap prefilter; callers
 // still verify the exact comment before modifying any address.
-func scanSetEntries(r io.Reader, name, domain string) ([]ipsetEntry, error) {
+func scanSetRows(r io.Reader, name, domain string, visit func([]byte)) error {
 	scanner := bufio.NewScanner(r)
 	prefix := []byte("add " + name + " ")
 	needle := []byte(domain)
-	var entries []ipsetEntry
 	for scanner.Scan() {
-		line, ok := bytes.CutPrefix(scanner.Bytes(), prefix)
-		if !ok || !bytes.Contains(line, needle) {
-			continue
+		row, ok := bytes.CutPrefix(scanner.Bytes(), prefix)
+		if ok && len(row) > 0 && bytes.Contains(row, needle) {
+			visit(row)
 		}
-		ip, _, _ := bytes.Cut(line, []byte(" "))
-		entries = append(entries, ipsetEntry{Entry: string(ip), Comment: parseCommentFromLine(string(line))})
 	}
-	return entries, scanner.Err()
+	return scanner.Err()
+}
+
+func scanSetEntries(r io.Reader, name, domain string) ([]ipsetEntry, error) {
+	var entries []ipsetEntry
+	err := scanSetRows(r, name, domain, func(row []byte) {
+		line := string(row)
+		ip, _, _ := strings.Cut(line, " ")
+		entries = append(entries, ipsetEntry{Entry: ip, Comment: parseCommentFromLine(line)})
+	})
+	return entries, err
 }
 
 func listSetEntries(name, domain string) ([]ipsetEntry, error) {
-	if err := initCheck(); err != nil {
+	var entries []ipsetEntry
+	// Deleting a rule can involve a family that was never created.
+	err := readSet(name, func(r io.Reader) error {
+		var err error
+		entries, err = scanSetEntries(r, name, domain)
+		return err
+	})
+	if err != nil {
+		var exitErr *exec.ExitError
+		if domain == "" && errors.As(err, &exitErr) && !ipsetPresent(name) {
+			return nil, nil
+		}
 		return nil, err
+	}
+	return entries, nil
+}
+
+func readSet(name string, scan func(io.Reader) error) error {
+	if err := initCheck(); err != nil {
+		return err
 	}
 	cmd := exec.Command(ipsetPath, "save", name)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return err
 	}
-	entries, scanErr := scanSetEntries(stdout, name, domain)
+	scanErr := scan(stdout)
+	// On a scanner error the producer may still be blocked on a full pipe.
 	stdout.Close()
-	if err := cmd.Wait(); err != nil {
-		// Deleting a rule can involve a family that was never created.
-		if domain == "" && !ipsetPresent(name) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to inspect ipset %s: %w (%s)", name, err, stderr.String())
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return fmt.Errorf("read ipset %s: %w", name, scanErr)
 	}
-	return entries, scanErr
+	if waitErr != nil {
+		return fmt.Errorf("failed to inspect ipset %s: %w (%s)", name, waitErr, stderr.String())
+	}
+	return nil
 }
 
 func removeEntries(name string, entries []string) error {
@@ -457,10 +500,8 @@ func removeEntries(name string, entries []string) error {
 	for _, entry := range entries {
 		fmt.Fprintf(&script, "del %s %s\n", name, entry)
 	}
-	cmd := exec.Command(ipsetPath, "-exist", "restore")
-	cmd.Stdin = strings.NewReader(script.String())
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("remove entries from %s: %w (%s)", name, err, out)
+	if err := restoreEntries(script.String()); err != nil {
+		return fmt.Errorf("remove entries from %s: %w", name, err)
 	}
 	return nil
 }

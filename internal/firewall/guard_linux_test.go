@@ -327,6 +327,7 @@ func TestIPSetNetns(t *testing.T) {
 		"*.lab", "*.cdn.example", "192.0.2.1/32", "198.51.100.0/24", "2001:db8::1",
 	}}
 	rules.rebuildIndexLocked()
+	before4, before6 := ManagedIpsetCounts()
 	n, err := rules.ResyncStaticEntries()
 	must(err)
 	if n != 3 {
@@ -335,6 +336,9 @@ func TestIPSetNetns(t *testing.T) {
 	has(staticSet(name), "192.0.2.1", true)
 	has(staticSet(name), "198.51.100.0/24", true)
 	has(staticSet(name+"-6"), "2001:db8::1", true)
+	if v4, v6 := ManagedIpsetCounts(); v4-before4 != 2 || v6-before6 != 1 {
+		t.Fatalf("incorrect count changes after restore: v4=%d v6=%d", v4-before4, v6-before6)
+	}
 	m := NewIpRuleManager(rules, rules.RuntimeOptions(), rules.registry)
 	const host = "a.lab"
 	answer := func(ip string, pending bool) []net.IP {
@@ -371,11 +375,132 @@ func TestIPSetNetns(t *testing.T) {
 	has(name, next, true)
 	must(exec.Command("ipset", "add", name, "203.0.113.8", "comment", "other").Run())
 	must(exec.Command("ipset", "add", name, "203.0.113.9", "comment", "img.cdn.example").Run())
+	must(exec.Command("ipset", "add", name, "203.0.113.10", "comment", buildRuleComment("img.cdn.example", "img.cdn.example")).Run())
+	must(m.ReconcileDNS(rules.Groups()))
+	has(name, "203.0.113.10", true)
+	stalePolicy := m.Policy(host)
+	queued := answer("203.0.113.4", true)
 	must(rules.DelChain("Wireguard", "lab"))
+	// A legacy job may have looked up its rule before waiting for this
+	// set's lock. Deletion invalidates its refresh record under that lock.
+	must(m.syncResolvedIPs("Wireguard", "lab", "*.lab", host, filterIPs(queued, false), false))
+	must(m.SyncFromAnswers(host, queued))
+	has(name, "203.0.113.4", false)
+	// A query that already obtained its policy can race deletion or a
+	// move. It must not recreate addresses in the old chain after cleanup.
+	if _, err := m.PrepareAnswers(stalePolicy, b); err != nil {
+		t.Fatal(err)
+	}
+	has(name, "203.0.113.10", false)
 	has(name, next, false)
 	has(name, "192.0.2.1", false)
 	has(staticSet(name), "192.0.2.1", false)
 	has(staticSet(name+"-6"), "2001:db8::1", false)
 	has(name, "203.0.113.8", true)
 	has(name, "203.0.113.9", false)
+	must(rules.AddRule("Wireguard", "moved", "*.lab"))
+	if _, err := m.PrepareAnswers(stalePolicy, b); err != nil {
+		t.Fatal(err)
+	}
+	has(name, next, false)
+	has("vpner-Wireguard-moved", next, true)
+
+	// ipset treats leading zeroes as octal and does not accept a mapped
+	// IPv6 spelling in an inet set. All three edit paths must agree.
+	for _, entry := range []struct{ rule, kernel string }{
+		{"203.0.113.1/024", "203.0.113.0/24"},
+		{"::ffff:198.51.100.1/120", "198.51.100.0/24"},
+		{"::ffff:192.0.2.1", "192.0.2.1"},
+	} {
+		must(rules.AddRule("Wireguard", "lab", entry.rule))
+		has(staticSet(name), entry.kernel, true)
+		must(exec.Command("ipset", "flush", staticSet(name)).Run())
+		must(rules.restoreStaticRules())
+		has(staticSet(name), entry.kernel, true)
+		must(rules.DelRule("Wireguard", "lab", entry.rule))
+		has(staticSet(name), entry.kernel, false)
+	}
+
+	t.Run("long DNS owners", testLongDNSOwners)
+
+	// A similarly named chain must never be swapped or destroyed by a
+	// timeout migration. Once free, the temporary name may be reused.
+	const migration = "vpner-Wireguard-migrate"
+	original, err := EnsureIPSet(migration, "inet", 3600)
+	must(err)
+	must(original.BulkAddComment([]string{first}, "tag timeout 42", 3600))
+	other, err := EnsureIPSet(migration+"-tmp", "inet", 0)
+	must(err)
+	must(other.Add(next, 0))
+	if _, err := EnsureIPSet(migration, "inet", 0); err == nil {
+		t.Fatal("migration reused another chain's set")
+	}
+	has(migration, first, true)
+	has(other.Name, next, true)
+	must(destroyIPSet(other.Name))
+	_, err = EnsureIPSet(migration, "inet", 0)
+	must(err)
+	entries, err := listSetEntries(migration, "")
+	must(err)
+	if len(entries) != 1 || entries[0].Entry != first || entries[0].Comment != "tag timeout 42" {
+		t.Fatalf("migration lost entries or comments: %+v", entries)
+	}
+}
+
+func testLongDNSOwners(t *testing.T) {
+	const name, wildcard = "vpner-Wireguard-long", "*.example.com"
+	const ip, next = "203.0.113.101", "203.0.113.102"
+	host := strings.Repeat("a", 58) + "." + strings.Repeat("b", 58) + ".example.com"
+	suffix := strings.Repeat("d", 61)
+	longest := strings.Repeat(strings.Repeat("c", 63)+".", 3) + suffix
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(domain, address, comment string) {
+		t.Helper()
+		entries, err := listSetEntries(name, domain)
+		must(err)
+		if len(entries) != 1 || entries[0].Entry != address || entries[0].Comment != comment {
+			t.Fatalf("want %s tagged %q, got %+v", address, comment, entries)
+		}
+	}
+	rules := newTestUnblockManager(t)
+	must(rules.AddRule("Wireguard", "long", wildcard))
+	m := NewIpRuleManager(rules, rules.RuntimeOptions(), rules.registry)
+	_, err := m.PrepareAnswers(m.Policy(host), []net.IP{net.ParseIP(ip)})
+	must(err)
+	check(host, ip, buildRuleComment(wildcard, host))
+
+	// The user added an exact rule while stopped. Repeating the domain
+	// in the new tag would exceed ipset's limit and abort startup.
+	rules.cachedConf.Rules["Wireguard"]["long"] = []string{host, wildcard, "*." + suffix}
+	rules.rebuildIndexLocked()
+	m = NewIpRuleManager(rules, rules.RuntimeOptions(), rules.registry)
+	must(m.ReconcileDNS(rules.Groups()))
+	check(host, ip, "v|"+host)
+	// Legacy sync should retire the first address even at the 253-byte
+	// DNS limit, where the compact tag fills the whole comment.
+	for _, address := range []string{"203.0.113.103", next} {
+		answers := []net.IP{net.ParseIP(address)}
+		_, err = m.PrepareAnswers(m.Policy(longest), answers)
+		must(err)
+		must(m.SyncFromAnswers(longest, answers))
+	}
+	must(m.ReconcileDNS(rules.Groups()))
+	must(m.sweepLegacyEntries(name))
+	must(rules.DelRule("Wireguard", "long", wildcard))
+	check(host, ip, "v|"+host)
+	check(longest, next, "v|"+longest)
+	must(rules.DelRule("Wireguard", "long", host))
+	// A queued answer for the deleted owner must not restore its IP.
+	must(m.syncResolvedIPs("Wireguard", "long", host, host, []string{ip}, false))
+	must(rules.DelRule("Wireguard", "long", "*."+suffix))
+	entries, err := listSetEntries(name, "")
+	must(err)
+	if len(entries) != 0 {
+		t.Fatalf("orphaned DNS entries: %+v", entries)
+	}
 }
