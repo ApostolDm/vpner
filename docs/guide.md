@@ -87,6 +87,10 @@ This selects the first server in a subscription, starts the connection and enabl
 | Change servers and keep your rules | `vpnerctl xray update xray1 --file /tmp/link.txt --index 1` |
 | Start or stop the connection | `vpnerctl xray start xray1` or `vpnerctl xray stop xray1` |
 
+Without `--index`, `xray create` imports every server in the subscription. To select a single server, pass its decimal number starting at 1. The client rejects zero and negative indexes.
+
+Files, standard input and HTTP subscriptions have a 4 MiB limit. Oversized input stops the import before any chains are created. When importing multiple servers, the RPC timeout applies to each server separately.
+
 ## UDP
 
 **WireGuard and OpenVPN** handle UDP without TPROXY.
@@ -129,11 +133,15 @@ timeout: 12s
 
 If you keep the router host key in a separate file, set `ssh-known-hosts` to its path. The client never falls back to TCP when SSH fails.
 
+Keep a single YAML document in `~/.vpner.cnf`. Select one of `--ssh`, `--unix` or `--addr` with a nonempty value to override the connection method in your configuration file. The client uses a saved TCP password only for the address in the same file.
+
 ## Backup DNS
 
 List two HTTPS endpoints in `doh.servers` in your preferred order and set `doh.failover-only: true`. The next server receives a query only after a connection failure, timeout, invalid response or `SERVFAIL`. Responses such as `NXDOMAIN` and `REFUSED` end the lookup.
 
-Before restarting, check the configuration on the router. This command leaves the running service alone.
+When several `dnsServer.custom-resolve` rules match a domain, an exact name wins. Otherwise the mask with the most characters excluding `*` wins. A tie goes to the first DNS server address in lexicographic order.
+
+Keep the configuration, tracked interfaces and rules in separate files with one YAML document per file. Before restarting, check the main configuration on the router. This command leaves the running service alone.
 
 ```sh
 /opt/etc/vpner/vpnerd --check-config

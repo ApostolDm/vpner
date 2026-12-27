@@ -66,7 +66,7 @@ You can now [add your first site](../README.md) or [connect Xray](guide.md#xray)
 
 ## Update vpner
 
-`vpnerctl update --apply` keeps your package variant, backs up your settings and restarts the service. It also updates the bundled CLI. Add `--cli` to update a separate CLI.
+`vpnerctl update --apply` keeps your package variant, backs up your settings and restarts the service. The backup includes YAML files in `/opt/etc/vpner` and Xray JSON and YAML profiles in the `xray` subdirectory. The bundled CLI updates with the service. Add `--cli` to update a separate CLI. To include prereleases such as release candidates, use `--prerelease`.
 
 ```sh
 vpnerctl update --apply

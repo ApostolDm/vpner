@@ -6,7 +6,7 @@ Run these commands on your computer from the repository root with Go 1.25.4 or n
 
 ## Entware packages
 
-Install Go and [UPX](https://github.com/upx/upx/releases) to build the full set. Specify the Go architecture and the Entware name from `opkg print-architecture`. The script recreates `build/` and replaces compiled service files in the repository root.
+Install Go and [UPX](https://github.com/upx/upx/releases) to build the full set. Specify the Go architecture and the Entware name from `opkg print-architecture`. The script keeps other builds in `build/`. It replaces packages with matching filenames and the compiled service files in the repository root.
 
 Local builds use the UPX installed on your computer. To match a release build, check `upx --version` against the [version pinned in GitHub Actions](../.github/actions/setup-upx/action.yml).
 
@@ -52,18 +52,35 @@ vpnerctl --version
 
 ```sh
 go build ./...
-go test ./...
+go test -race ./...
 go vet ./...
 ```
 
-Network tests require Docker. The [test-guard.sh](../scripts/test-guard.sh) script tests the kill switch and IP sets in an isolated container.
+Network tests require Docker. The [test-guard.sh](../scripts/test-guard.sh) script tests the kill switch and IP sets in an isolated container. A second container starts the daemon, changes rules via the CLI and checks route recovery after a restart. Both containers run without external network access.
 
 ```sh
 ./scripts/test-guard.sh
 ```
 
-Use the command below to benchmark rule matching and the DNS cache. For `ipset` measurements, run `VPNER_BENCH=1 ./scripts/test-guard.sh`.
+The script also checks that a failed rules file write leaves the active route in place. To test VLESS traffic, supply a Linux Xray executable built for the Docker host's architecture. The script runs both ends of the connection and an echo service inside the container. It checks TCP traffic before and after a profile update and a daemon restart.
 
 ```sh
-go test -run '^$' -bench 'Benchmark(MatchDomain|AnswerCache)' -benchmem ./internal/firewall ./internal/resolver
+VPNER_TEST_XRAY=/path/to/linux/xray ./scripts/test-guard.sh
 ```
+
+The command below benchmarks rule matching, IP set maintenance, DNS caching, interface loading, log processing and Xray duplicate detection. For `ipset` measurements, run `VPNER_BENCH=1 ./scripts/test-guard.sh`.
+
+```sh
+go test -run '^$' -bench 'Benchmark(MatchDomain|Maintenance|AnswerCache|ResolveTrackedInterfaces|StreamFragments|CheckDuplicate)' -benchmem \
+  ./internal/firewall ./internal/resolver ./internal/netif ./internal/logx ./internal/proxy
+```
+
+## Regenerate gRPC bindings
+
+To reproduce the checked-in files, make sure `protoc 29.3`, `protoc-gen-go 1.36.11` and `protoc-gen-go-grpc 1.5.1` are on your `PATH`. After changing a schema, run this command from the repository root.
+
+```sh
+go run ./tools/regenerate-proto
+```
+
+Include `option go_package` in new schemas. A failed generator leaves the existing files intact. After deleting a schema, check `internal/grpc/` and remove obsolete generated files manually.

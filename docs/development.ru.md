@@ -6,7 +6,7 @@
 
 ## Пакеты для Entware
 
-Для полной сборки понадобятся Go и [UPX](https://github.com/upx/upx/releases). Укажите архитектуру Go и имя архитектуры из `opkg print-architecture`. Скрипт пересоздаёт `build/` и заменяет собранные файлы службы в корне проекта.
+Для полной сборки понадобятся Go и [UPX](https://github.com/upx/upx/releases). Укажите архитектуру Go и имя архитектуры из `opkg print-architecture`. Скрипт сохраняет другие сборки в `build/`. Он заменяет только одноимённые пакеты и собранные файлы службы в корне проекта.
 
 Локальная сборка использует установленный на компьютере UPX. Чтобы повторить сборку релиза, сверьте вывод `upx --version` с [версией в GitHub Actions](../.github/actions/setup-upx/action.yml).
 
@@ -52,18 +52,35 @@ vpnerctl --version
 
 ```sh
 go build ./...
-go test ./...
+go test -race ./...
 go vet ./...
 ```
 
-Для сетевых тестов нужен Docker. Скрипт [test-guard.sh](../scripts/test-guard.sh) проверяет Kill Switch и наборы IP в изолированном контейнере.
+Для сетевых тестов нужен Docker. Скрипт [test-guard.sh](../scripts/test-guard.sh) проверяет Kill Switch и наборы IP в изолированном контейнере. Во втором контейнере скрипт запускает службу, меняет правила через CLI и проверяет восстановление маршрута после перезапуска. Оба контейнера работают без внешней сети.
 
 ```sh
 ./scripts/test-guard.sh
 ```
 
-Для замеров поиска по правилам и кэша DNS используйте команду ниже. Для замеров работы с `ipset` запустите `VPNER_BENCH=1 ./scripts/test-guard.sh`.
+Скрипт также проверяет, что при ошибке записи файла правил служба сохраняет работающий маршрут. Для проверки реальной передачи данных через VLESS укажите путь к исполняемому файлу Xray для Linux под архитектуру Docker. Скрипт запускает клиент, сервер и эхо-службу внутри контейнера. Он проверяет TCP до и после обновления профиля и перезапуска службы.
 
 ```sh
-go test -run '^$' -bench 'Benchmark(MatchDomain|AnswerCache)' -benchmem ./internal/firewall ./internal/resolver
+VPNER_TEST_XRAY=/path/to/linux/xray ./scripts/test-guard.sh
 ```
+
+Команда ниже измеряет поиск по правилам, обслуживание наборов IP, работу кэша DNS, загрузку интерфейсов, обработку журналов и поиск дубликатов Xray. Для замеров работы с `ipset` запустите `VPNER_BENCH=1 ./scripts/test-guard.sh`.
+
+```sh
+go test -run '^$' -bench 'Benchmark(MatchDomain|Maintenance|AnswerCache|ResolveTrackedInterfaces|StreamFragments|CheckDuplicate)' -benchmem \
+  ./internal/firewall ./internal/resolver ./internal/netif ./internal/logx ./internal/proxy
+```
+
+## Обновление gRPC
+
+Для воспроизведения текущих файлов установите в `PATH` версии `protoc 29.3`, `protoc-gen-go 1.36.11` и `protoc-gen-go-grpc 1.5.1`. После изменения схем выполните команду из корня проекта.
+
+```sh
+go run ./tools/regenerate-proto
+```
+
+Укажите `option go_package` в новых схемах. Если генератор завершится с ошибкой, прежние файлы сохранятся. После удаления схемы проверьте, остались ли ненужные файлы в `internal/grpc/`, и удалите их вручную.
