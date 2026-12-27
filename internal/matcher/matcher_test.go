@@ -1,6 +1,29 @@
 package matcher
 
-import "testing"
+import (
+	"net/netip"
+	"testing"
+)
+
+func TestNetwork(t *testing.T) {
+	for pattern, want := range map[string]string{
+		"203.0.113.8/024":      "203.0.113.0/24",
+		"203.0.113.9":          "203.0.113.9/32",
+		"fd00::7/56":           "fd00::/56",
+		"::ffff:192.0.2.1/120": "192.0.2.0/24",
+		"::ffff:192.0.2.1/80":  "::/80",
+		"::ffff:192.0.2.1":     "192.0.2.1/32",
+	} {
+		if got := Network(pattern); got != netip.MustParsePrefix(want) {
+			t.Errorf("Network(%q) = %v, want %s", pattern, got, want)
+		}
+	}
+	for _, invalid := range []string{"", "*.example", "3.example", "fe80::1%eth0/64", "192.0.2.1/33", "::/129", "::/+10"} {
+		if Network(invalid).IsValid() {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+}
 
 func TestValidate(t *testing.T) {
 	t.Parallel()

@@ -2,32 +2,37 @@ package matcher
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
 // Network returns the address range of an IP or CIDR rule. A domain
 // returns the zero prefix. Treat mapped IPv4 addresses like net.IP.Equal.
 func Network(pattern string) netip.Prefix {
-	if !strings.Contains(pattern, "/") {
-		addr, err := netip.ParseAddr(pattern)
-		if err != nil || addr.Zone() != "" {
-			return netip.Prefix{}
-		}
+	// Most rules are names. Don't build a ParseAddr error for each one.
+	if !strings.Contains(pattern, ":") && (pattern == "" || pattern[0] < '0' || pattern[0] > '9') {
+		return netip.Prefix{}
+	}
+	host, mask, cidr := strings.Cut(pattern, "/")
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return netip.Prefix{}
+	}
+	if !cidr {
 		addr = addr.Unmap()
 		return netip.PrefixFrom(addr, addr.BitLen())
 	}
-	_, network, err := net.ParseCIDR(pattern)
+	// Like net.ParseCIDR, accept decimal mask lengths with leading zeros.
+	bits, err := strconv.ParseUint(mask, 10, 8)
 	if err != nil {
 		return netip.Prefix{}
 	}
-	addr, _ := netip.AddrFromSlice(network.IP)
-	bits, _ := network.Mask.Size()
-	if addr.Is4In6() {
-		return netip.PrefixFrom(addr.Unmap(), bits-96)
+	prefix := netip.PrefixFrom(addr, int(bits)).Masked()
+	if addr := prefix.Addr(); addr.Is4In6() {
+		return netip.PrefixFrom(addr.Unmap(), prefix.Bits()-96)
 	}
-	return netip.PrefixFrom(addr, bits)
+	return prefix
 }
 
 // Normalize leaves the meaning of wildcards intact and treats DNS names as
@@ -64,7 +69,11 @@ func Overlap(a, b string) bool {
 	if x.IsValid() || y.IsValid() {
 		return x.Overlaps(y)
 	}
+	return OverlapDomains(a, b)
+}
 
+// OverlapDomains compares two rules already classified as domain patterns.
+func OverlapDomains(a, b string) bool {
 	hasWildcard1 := strings.Contains(a, "*")
 	hasWildcard2 := strings.Contains(b, "*")
 
@@ -76,8 +85,8 @@ func Overlap(a, b string) bool {
 	case hasWildcard1 && !hasWildcard2:
 		return Match(a, b)
 	default:
-		core1 := strings.ReplaceAll(a, "*", "")
-		core2 := strings.ReplaceAll(b, "*", "")
+		core1 := strings.Trim(a, "*")
+		core2 := strings.Trim(b, "*")
 		return strings.Contains(core1, core2) || strings.Contains(core2, core1)
 	}
 }

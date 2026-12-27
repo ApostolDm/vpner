@@ -2,7 +2,7 @@ package firewall
 
 import (
 	"fmt"
-	"net"
+	"net/netip"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ApostolDmitry/vpner/internal/logx"
+	"github.com/ApostolDmitry/vpner/internal/matcher"
 	"github.com/ApostolDmitry/vpner/internal/vpnkind"
 )
 
@@ -200,15 +201,15 @@ func resolveLocalExceptions(configList []string) (v4, v6 []string) {
 		if raw == "" {
 			continue
 		}
-		fam, ok := exceptionFamily(raw)
-		if !ok {
+		prefix := matcher.Network(raw)
+		if !prefix.IsValid() {
 			logx.Warnf("ignoring invalid local-exception %q (not an IP or CIDR)", raw)
 			continue
 		}
-		if fam == 6 {
-			userV6 = append(userV6, raw)
+		if prefix.Addr().Is6() {
+			userV6 = append(userV6, kernelNetwork(prefix))
 		} else {
-			userV4 = append(userV4, raw)
+			userV4 = append(userV4, kernelNetwork(prefix))
 		}
 	}
 	if len(userV4) > 0 {
@@ -220,20 +221,13 @@ func resolveLocalExceptions(configList []string) (v4, v6 []string) {
 	return v4, v6
 }
 
-func exceptionFamily(s string) (int, bool) {
-	if ip := net.ParseIP(s); ip != nil {
-		if ip.To4() != nil {
-			return 4, true
-		}
-		return 6, true
+// Pass the same range the matcher validated. ipset parses /024 as octal
+// and rejects ::ffff: addresses when the selected family is inet.
+func kernelNetwork(prefix netip.Prefix) string {
+	if prefix.Bits() == prefix.Addr().BitLen() {
+		return prefix.Addr().String()
 	}
-	if ip, _, err := net.ParseCIDR(s); err == nil {
-		if ip.To4() != nil {
-			return 4, true
-		}
-		return 6, true
-	}
-	return 0, false
+	return prefix.String()
 }
 
 func (i *IptablesManager) CleanupStaleState() {
